@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -194,4 +195,42 @@ func TestDeleteCanRecoverTaskProfileCleanupFailure(t *testing.T) {
 
 func (b *pendingPrepareBrowser) PrepareSessionContext(_ context.Context, id string) error {
 	return b.PrepareSession(id)
+}
+
+func TestFailedDeleteClosesSessionMetadataUntilExplicitRecovery(t *testing.T) {
+	m := session.NewManager(session.ManagerOptions{Workdir: t.TempDir()})
+	created, err := m.Create(session.CreateInput{ProfilePath: "/review/profile.tgz", Fingerprint: browser.FingerprintFromSeed("close-state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.RuntimeSessionID
+	info, err := m.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &lateCleanupBrowser{}
+	h := controller.NewSessionController(m, b, "")
+	w := httptest.NewRecorder()
+	h.DeleteSession(w, httptest.NewRequest("DELETE", "/", nil), id)
+	if w.Code != 503 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if _, err := m.Get(id); !errors.Is(err, session.ErrSessionNotFound) {
+		t.Fatal("failed deletion left metadata usable for browser recreation")
+	}
+	if err := m.Touch(id, "serve_live_view"); !errors.Is(err, session.ErrSessionNotFound) {
+		t.Fatal("old live-view token can still renew a closing session")
+	}
+	if _, err := os.Stat(info.ProfileDir); err != nil {
+		t.Fatal("unconfirmed cleanup deleted the profile", err)
+	}
+	b.ready.Store(true)
+	w = httptest.NewRecorder()
+	h.DeleteSession(w, httptest.NewRequest("DELETE", "/", nil), id)
+	if w.Code != 200 {
+		t.Fatalf("recovery: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(info.ProfileDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovered profile still exists: %v", err)
+	}
 }

@@ -77,7 +77,7 @@ func (h *SessionController) submitTask(w http.ResponseWriter, id, operation stri
 				op.name = "delete_session"
 			}
 			h.operations.mu.Unlock()
-			if err := h.browser.Close(id); err != nil {
+			if err := h.closeSessionBrowser(id); err != nil {
 				h.operations.quarantine(id)
 				return err
 			}

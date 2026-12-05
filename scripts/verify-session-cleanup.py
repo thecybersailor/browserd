@@ -153,7 +153,7 @@ def main():
         (args.output / 'check.stderr').write_text(check.stderr)
         check.check_returncode()
         result = json.loads(check.stdout)
-        for event in ['created', 'renewed', 'expiry_claimed', 'operation_started',
+        for event in ['created', 'renewed', 'closing', 'expiry_claimed', 'operation_started',
                       'operation_finished', 'close_started', 'close_stage', 'close_completed', 'deleted']:
             assert 'event=' + event in log_text, 'missing lifecycle event: ' + event
         assert 'reason=navigate' in log_text and 'ttl_sec=5' in log_text

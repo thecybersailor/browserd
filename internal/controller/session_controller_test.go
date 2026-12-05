@@ -2008,3 +2008,5 @@ func runBrowserTask(t *testing.T, h *controller.SessionController, submit func(h
 func (f *fakeBrowserRuntime) PrepareSessionContext(_ context.Context, id string) error {
 	return f.PrepareSession(id)
 }
+
+func (f *fakeSessionManager) MarkClosing(string) error { return nil }

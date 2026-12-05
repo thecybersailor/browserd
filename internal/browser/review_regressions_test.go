@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -212,5 +213,34 @@ func TestCheckpointWaitsForInitializingBrowser(t *testing.T) {
 	}
 	if err := <-checkpoint; !errors.Is(err, ErrProfileCheckpointFailed) {
 		t.Fatalf("checkpoint accepted failed startup: %v", err)
+	}
+}
+
+// A successful leader exit can still leave its stdout pipe open in a child.
+// Once the whole group is stopped, the old pipe-drain error must not quarantine
+// a session forever.
+func TestStopRecoversAfterInheritedOutputPipeTimeout(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	r := &LiveRuntime{runtimeSessionID: "pipe-timeout"}
+	proc, err := r.startProcess(context.Background(), LiveCommand{Name: "/bin/sh", Args: []string{"-c", `(trap '' TERM; echo ready > "$1"; exec sleep 30) & while [ ! -f "$1" ]; do sleep 0.01; done; exit 0`, "review", ready}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.processes = []*liveProcess{proc}
+	defer func() { _ = syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGKILL); <-proc.done }()
+	select {
+	case <-proc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader Wait did not finish")
+	}
+	if !errors.Is(proc.err, exec.ErrWaitDelay) {
+		t.Fatalf("expected inherited-pipe timeout: %v", proc.err)
+	}
+	if err := r.Stop(context.Background()); err != nil {
+		t.Fatalf("could not confirm cleanup after pipe timeout: %v", err)
+	}
+	if err := syscall.Kill(-proc.cmd.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("group survived: %v", err)
 	}
 }

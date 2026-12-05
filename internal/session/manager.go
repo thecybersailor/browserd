@@ -81,6 +81,7 @@ type runtimeSession struct {
 type Manager interface {
 	Create(input CreateInput) (CreateOutput, error)
 	Commit(runtimeSessionID string, input CommitInput) (CommitOutput, error)
+	MarkClosing(runtimeSessionID string) error
 	Delete(runtimeSessionID string) error
 	Get(runtimeSessionID string) (SessionInfo, error)
 	Touch(runtimeSessionID string, reason string) error
@@ -294,6 +295,26 @@ func normalizeProfilePath(value string) (string, error) {
 		return "", ErrInvalidRequest
 	}
 	return "/" + cleanKey, nil
+}
+
+// MarkClosing fences all future lookups and renewals before browser cleanup.
+// It preserves the profile and ownership until explicit deletion succeeds.
+func (m *manager) MarkClosing(runtimeSessionID string) error {
+	if strings.TrimSpace(runtimeSessionID) == "" {
+		return ErrInvalidRequest
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.sessions[runtimeSessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	if !current.Closing {
+		current.Closing = true
+		m.sessions[runtimeSessionID] = current
+		slog.Info("browser session lifecycle", "event", "closing", "runtime_session_id", runtimeSessionID)
+	}
+	return nil
 }
 
 func (m *manager) Delete(runtimeSessionID string) error {

@@ -251,7 +251,7 @@ func (h *SessionController) CreateSession(w http.ResponseWriter, r *http.Request
 	if h.browser != nil {
 		if err := h.browser.PrepareSessionContext(r.Context(), out.RuntimeSessionID); err != nil {
 			slog.Warn("browser session lifecycle", "event", "initialization_failed", "runtime_session_id", out.RuntimeSessionID)
-			if closeErr := h.browser.Close(out.RuntimeSessionID); closeErr != nil {
+			if closeErr := h.closeSessionBrowser(out.RuntimeSessionID); closeErr != nil {
 				h.operations.quarantine(out.RuntimeSessionID)
 				types.WriteErr(w, http.StatusServiceUnavailable, "SESSION_CLOSE_FAILED", "browser initialization failed and cleanup did not complete; inspect lifecycle logs for this session")
 				return
@@ -285,7 +285,7 @@ func (h *SessionController) CreateSession(w http.ResponseWriter, r *http.Request
 	}
 	if r.Context().Err() != nil {
 		if h.browser != nil {
-			if err := h.browser.Close(out.RuntimeSessionID); err != nil {
+			if err := h.closeSessionBrowser(out.RuntimeSessionID); err != nil {
 				h.operations.quarantine(out.RuntimeSessionID)
 				return
 			}
@@ -359,18 +359,29 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 	types.WriteOK(w, http.StatusOK, out)
 }
 
+// Fence session metadata before releasing the browser. View connections do
+// not hold the page-operation guard, so that guard alone cannot prevent a late
+// connection from recreating a browser after its close worker completes.
+func (h *SessionController) closeSessionBrowser(id string) error {
+	if err := h.manager.MarkClosing(id); err != nil && !errors.Is(err, session.ErrSessionNotFound) {
+		return err
+	}
+	if h.browser != nil {
+		return h.browser.Close(id)
+	}
+	return nil
+}
+
 func (h *SessionController) DeleteSession(w http.ResponseWriter, _ *http.Request, runtimeSessionID string) {
 	release, acquired := h.beginOperation(w, runtimeSessionID, "delete_session")
 	if !acquired {
 		return
 	}
 	defer release()
-	if h.browser != nil {
-		if err := h.browser.Close(runtimeSessionID); err != nil {
-			h.operations.quarantine(runtimeSessionID)
-			types.WriteErr(w, http.StatusServiceUnavailable, "SESSION_CLOSE_FAILED", "browser cleanup did not complete; inspect lifecycle logs for this session before retrying deletion")
-			return
-		}
+	if err := h.closeSessionBrowser(runtimeSessionID); err != nil {
+		h.operations.quarantine(runtimeSessionID)
+		types.WriteErr(w, http.StatusServiceUnavailable, "SESSION_CLOSE_FAILED", "browser cleanup did not complete; inspect lifecycle logs for this session before retrying deletion")
+		return
 	}
 	h.revokeRuntimeSession(runtimeSessionID)
 	err := h.manager.Delete(runtimeSessionID)
@@ -1044,7 +1055,7 @@ func (h *SessionController) ReapExpiredSessions(now time.Time) int {
 	for _, info := range expired {
 		runtimeSessionID := info.RuntimeSessionID
 		if h.browser != nil {
-			if err := h.browser.Close(runtimeSessionID); err != nil {
+			if err := h.closeSessionBrowser(runtimeSessionID); err != nil {
 				h.operations.quarantine(runtimeSessionID)
 				slog.Error("browser session lifecycle", "event", "expiry_close_failed", "runtime_session_id", runtimeSessionID, "action", "quarantined")
 				continue

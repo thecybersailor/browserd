@@ -6,6 +6,7 @@ Session idle TTL and async task execution timeout are separate controls. A succe
 
 - Each browser is registered before initialization reads session metadata or creates resources. Concurrent initialization shares that instance. Close cancels initialization and waits for it to hand off all partial resources before cleanup can succeed. Each browser has at most one cleanup worker at a time and a single owner of `Cmd.Wait`. A `Close` caller waits at most 10 seconds; concurrent calls share that attempt’s result.
 - Chromium termination no longer blocks attempts to stop Xvfb, openbox, x11vnc and websockify. Desktop stop observes its deadline, escalates TERM to KILL, and signals remaining process groups even after the deadline expires. Completion requires both the direct child’s Wait result and disappearance of its process group, including descendants that outlive the group leader.
+- Before destructive browser cleanup, session metadata is marked closing. Existing live-view tokens cannot renew or recreate it while cleanup completes or awaits an explicit retry. Profile ownership and files remain until deletion succeeds.
 - Unconfirmed cleanup is an error. Explicit deletion returns `503 SESSION_CLOSE_FAILED`; expired cleanup logs `expiry_close_failed` and continues with other sessions. The browser remains unavailable for reuse and its metadata/profile are retained. There is no automatic retry after a failed cleanup attempt. A cleanup worker still completing after its caller timed out may finish normally. A later explicit DELETE starts a bounded recheck of retained resources; only confirmed cleanup permits metadata/profile deletion. Failed task stops and expiry cleanup keep ordinary operations blocked, while permitting this explicit deletion. An active, non-failed operation still rejects deletion with `SESSION_BUSY`.
 - The image runs `/sbin/tini -- /app/browserd` as its entrypoint. Tini is PID 1 and reaps orphaned Chromium/crashpad descendants. Browserd still waits for children it directly started; it does not race init with a generic `waitpid(-1)` loop.
 - Initialization cleanup and profile transfer propagate close failures instead of deleting the profile and reporting success.
@@ -28,6 +29,7 @@ Lifecycle records use `msg="browser session lifecycle"` and `runtime_session_id`
 
 | Event | Evidence |
 | --- | --- |
+| `closing` | Session metadata fenced against further lookups and renewals |
 | `created` | `ttl_sec`, `last_active_at`, `expires_at` |
 | `renewed` | The same times plus a fixed internal `reason`, such as `navigate`, `issue_viewer`, or `serve_live_view` |
 | `operation_started`, `operation_finished` | Operation name and elapsed time |
@@ -54,7 +56,7 @@ The script creates only a disposable local container, with no external network o
 
 The Go regressions additionally inject a stalled process wait, verify the public 10-second Close bound, confirm that another session can be closed, and check failure retention and concurrency under the race detector. These tests do not simulate production kernel I/O stalls or production S3/proxy infrastructure.
 
-The review regressions cover closing during initialization, partial Chromium startup, a group leader exiting before an ignored-TERM descendant, late exit confirmation after a cleanup timeout, and explicit deletion after `TASK_STOP_FAILED`. Initialization is also protected from expiry by the existing operation guard.
+The review regressions cover an inherited output pipe timing out after its leader exits (cleanup still requires the entire process group to disappear), metadata fencing after failed deletion, closing during initialization, partial Chromium startup, a group leader exiting before an ignored-TERM descendant, late exit confirmation after a cleanup timeout, and explicit deletion after `TASK_STOP_FAILED`. Initialization is also protected from expiry by the existing operation guard.
 
 ## Concurrent use and resource budgets
 

@@ -218,7 +218,9 @@ func waitLiveProcessGroup(ctx context.Context, proc *liveProcess) error {
 		select {
 		case <-proc.done:
 			var exitErr *exec.ExitError
-			if proc.err != nil && !errors.As(proc.err, &exitErr) {
+			// ErrWaitDelay confirms the leader exited but inherited output pipes
+			// did not drain. Require group disappearance below before accepting it.
+			if proc.err != nil && !errors.As(proc.err, &exitErr) && !errors.Is(proc.err, exec.ErrWaitDelay) {
 				return proc.err
 			}
 			if err := syscall.Kill(-proc.cmd.Process.Pid, 0); errors.Is(err, syscall.ESRCH) {

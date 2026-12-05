@@ -104,3 +104,42 @@ func TestCleanupFailureDoesNotResurrectDeletedSession(t *testing.T) {
 		t.Fatal("deleted session was recreated during error handling")
 	}
 }
+
+func TestMarkClosingRetainsProfileAndRejectsRenewalUntilDelete(t *testing.T) {
+	m := NewManager(ManagerOptions{Workdir: t.TempDir()})
+	input := CreateInput{ProfilePath: "/closing/profile.tgz", Fingerprint: testFingerprintConfig()}
+	out, err := m.Create(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := m.Get(out.RuntimeSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := m.MarkClosing(out.RuntimeSessionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Get(out.RuntimeSessionID); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("Get: %v", err)
+	}
+	if err := m.Touch(out.RuntimeSessionID, "serve_live_view"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("Touch: %v", err)
+	}
+	if _, err := os.Stat(info.ProfileDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(input); !errors.Is(err, ErrProfileInUse) {
+		t.Fatalf("closing profile lost ownership: %v", err)
+	}
+	if err := m.Delete(out.RuntimeSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MarkClosing(out.RuntimeSessionID); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("deleted session recreated: %v", err)
+	}
+	if _, err := m.Create(input); err != nil {
+		t.Fatalf("deleted profile not released: %v", err)
+	}
+}

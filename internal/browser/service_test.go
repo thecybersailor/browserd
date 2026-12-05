@@ -1112,3 +1112,5 @@ func TestShouldBypassUploadURLProxyForLocalHosts(t *testing.T) {
 		}
 	}
 }
+
+func (f fakeUploadSessionManager) MarkClosing(string) error { return nil }
