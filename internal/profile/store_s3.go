@@ -63,16 +63,6 @@ func (s *S3Store) Get(ctx context.Context, path string) (data []byte, version st
 	if err != nil {
 		return nil, "", false, err
 	}
-	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		if isS3NotFound(err) {
-			return nil, "", false, nil
-		}
-		return nil, "", false, err
-	}
 	obj, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
@@ -88,32 +78,36 @@ func (s *S3Store) Get(ctx context.Context, path string) (data []byte, version st
 	if err != nil {
 		return nil, "", false, err
 	}
-	return body, trimETag(head.ETag), true, nil
+	return body, trimETag(obj.ETag), true, nil
 }
 
-func (s *S3Store) Put(ctx context.Context, path string, data []byte) (newVersion string, err error) {
+func (s *S3Store) Put(ctx context.Context, path string, data []byte, expectedVersion string) (string, error) {
 	key, err := parseS3ProfilePath(path)
 	if err != nil {
 		return "", err
 	}
-
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(s.bucket),
-		Key:           aws.String(key),
-		Body:          bytes.NewReader(data),
-		ContentLength: aws.Int64(int64(len(data))),
-	})
+	if strings.TrimSpace(expectedVersion) == "" {
+		return "", ErrVersionConflict
+	}
+	input := &s3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentLength: aws.Int64(int64(len(data)))}
+	if expectedVersion == "new" {
+		input.IfNoneMatch = aws.String("*")
+	} else {
+		input.IfMatch = aws.String("\"" + expectedVersion + "\"")
+	}
+	out, err := s.client.PutObject(ctx, input)
 	if err != nil {
+		var api smithy.APIError
+		if errors.As(err, &api) && (api.ErrorCode() == "PreconditionFailed" || api.ErrorCode() == "ConditionalRequestConflict") {
+			return "", ErrVersionConflict
+		}
 		return "", err
 	}
-	after, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		return "", err
+	version := trimETag(out.ETag)
+	if version == "" {
+		return "", fmt.Errorf("profile write returned no ETag; outcome is unknown, inspect stored profile before retrying")
 	}
-	return trimETag(after.ETag), nil
+	return version, nil
 }
 
 func parseS3ProfilePath(value string) (string, error) {

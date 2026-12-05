@@ -315,7 +315,7 @@ func TestManager_TouchExtendsIdleExpiration(t *testing.T) {
 	}
 
 	now = now.Add(30 * time.Second)
-	if err := mgr.Touch(out.RuntimeSessionID); err != nil {
+	if err := mgr.Touch(out.RuntimeSessionID, "test"); err != nil {
 		t.Fatalf("touch: %v", err)
 	}
 	info, err = mgr.Get(out.RuntimeSessionID)
@@ -364,7 +364,7 @@ func TestManager_ClaimExpiredPreventsReuseUntilDelete(t *testing.T) {
 	if _, err := mgr.Get(out.RuntimeSessionID); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("claimed expired session must not be reused, got %v", err)
 	}
-	if err := mgr.Touch(out.RuntimeSessionID); !errors.Is(err, ErrSessionNotFound) {
+	if err := mgr.Touch(out.RuntimeSessionID, "test"); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("claimed expired session must not be touched, got %v", err)
 	}
 	if expired := mgr.ClaimExpired(now.Add(62 * time.Second)); len(expired) != 0 {
@@ -378,12 +378,12 @@ func TestManager_ClaimExpiredPreventsReuseUntilDelete(t *testing.T) {
 	}
 }
 
-func TestMemoryStore_PutOverwritesWithoutIfMatch(t *testing.T) {
+func TestMemoryStore_PutWithMatchingVersion(t *testing.T) {
 	store := profile.NewMemoryStore()
 	path := "/browser-sessions/t/c/s/profile.tgz"
 	store.Seed(path, []byte("x"), "v1")
-	if _, err := store.Put(context.Background(), path, []byte("y")); err != nil {
-		t.Fatalf("put must overwrite without if-match: %v", err)
+	if _, err := store.Put(context.Background(), path, []byte("y"), "v1"); err != nil {
+		t.Fatalf("put with matching version: %v", err)
 	}
 	got, _, found, err := store.Get(context.Background(), path)
 	if err != nil {

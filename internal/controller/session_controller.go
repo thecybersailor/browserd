@@ -19,6 +19,7 @@ import (
 	"browserd/internal/fingerprint"
 	"browserd/internal/live"
 	"browserd/internal/liveviewer"
+	"browserd/internal/profile"
 	"browserd/internal/runtime"
 	"browserd/internal/session"
 	"browserd/internal/tasks"
@@ -46,7 +47,7 @@ type browserRuntime interface {
 	ImportCookies(runtimeSessionID string, cookies []browser.CookieInput) (int, error)
 	ImportCookieConfig(runtimeSessionID string, config browser.CookieConfig) (int, error)
 	ImportProfileCookies(config browser.CookieConfig) (int, error)
-	PrepareSession(runtimeSessionID string) error
+	PrepareSessionContext(ctx context.Context, runtimeSessionID string) error
 	Checkpoint(runtimeSessionID string) error
 	Close(runtimeSessionID string) error
 	Navigate(ctx context.Context, runtimeSessionID string, input browser.NavigateInput) (browser.NavigateOutput, error)
@@ -135,6 +136,7 @@ type createSessionRequest struct {
 }
 
 type commitSessionRequest struct {
+	IfMatchVersion string `json:"ifMatchVersion,omitempty"`
 }
 
 type navigateRequest = browserdclient.NavigateInput
@@ -223,6 +225,9 @@ func (h *SessionController) CreateSession(w http.ResponseWriter, r *http.Request
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_PROXY_SERVER", err.Error())
 		return
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 	out, err := h.manager.Create(session.CreateInput{
 		ProfilePath: req.ProfilePath,
 		TTLSeconds:  req.TTLSeconds,
@@ -231,14 +236,33 @@ func (h *SessionController) CreateSession(w http.ResponseWriter, r *http.Request
 		ProxyServer: req.ProxyServer,
 	})
 	if err != nil {
-		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		if errors.Is(err, session.ErrProfileInUse) {
+			types.WriteErr(w, 409, "PROFILE_IN_USE", err.Error())
+		} else {
+			types.WriteErr(w, 400, "INVALID_REQUEST", err.Error())
+		}
 		return
 	}
+	release, acquired := h.beginOperation(w, out.RuntimeSessionID, "create_session")
+	if !acquired {
+		return
+	}
+	defer release()
 	if h.browser != nil {
-		if err := h.browser.PrepareSession(out.RuntimeSessionID); err != nil {
-			_ = h.browser.Close(out.RuntimeSessionID)
-			_ = h.manager.Delete(out.RuntimeSessionID)
+		if err := h.browser.PrepareSessionContext(r.Context(), out.RuntimeSessionID); err != nil {
+			slog.Warn("browser session lifecycle", "event", "initialization_failed", "runtime_session_id", out.RuntimeSessionID)
+			if closeErr := h.browser.Close(out.RuntimeSessionID); closeErr != nil {
+				h.operations.quarantine(out.RuntimeSessionID)
+				types.WriteErr(w, http.StatusServiceUnavailable, "SESSION_CLOSE_FAILED", "browser initialization failed and cleanup did not complete; inspect lifecycle logs for this session")
+				return
+			}
+			if deleteErr := h.manager.Delete(out.RuntimeSessionID); deleteErr != nil {
+				slog.Error("browser session lifecycle", "event", "initialization_cleanup_failed", "runtime_session_id", out.RuntimeSessionID)
+			}
 			switch {
+			case errors.Is(err, browser.ErrBrowserCapacity):
+				types.WriteErr(w, http.StatusServiceUnavailable, "BROWSER_CAPACITY_EXCEEDED", err.Error())
+				return
 			case errors.Is(err, browser.ErrProxyHopConfigMissing):
 				types.WriteErr(w, http.StatusServiceUnavailable, "PROXY_HOP_CONFIG_MISSING", err.Error())
 				return
@@ -259,6 +283,18 @@ func (h *SessionController) CreateSession(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	if r.Context().Err() != nil {
+		if h.browser != nil {
+			if err := h.browser.Close(out.RuntimeSessionID); err != nil {
+				h.operations.quarantine(out.RuntimeSessionID)
+				return
+			}
+		}
+		if err := h.manager.Delete(out.RuntimeSessionID); err != nil {
+			slog.Error("cancelled create cleanup failed", "runtime_session_id", out.RuntimeSessionID, "error", err)
+		}
+		return
+	}
 	types.WriteOK(w, http.StatusOK, out)
 }
 
@@ -272,7 +308,7 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "commit_session")
 	if !acquired {
 		return
 	}
@@ -282,8 +318,19 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid json body")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "commit_session") {
 		return
+	}
+	if req.IfMatchVersion != "" {
+		info, err := h.manager.Get(runtimeSessionID)
+		if err != nil {
+			types.WriteErr(w, 404, "SESSION_NOT_FOUND", err.Error())
+			return
+		}
+		if req.IfMatchVersion != info.Version {
+			types.WriteErr(w, 409, "PROFILE_VERSION_CONFLICT", profile.ErrVersionConflict.Error())
+			return
+		}
 	}
 	if h.browser != nil {
 		if err := h.browser.Checkpoint(runtimeSessionID); err != nil {
@@ -292,10 +339,13 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 		}
 	}
 	h.revokeRuntimeSession(runtimeSessionID)
-	out, err := h.manager.Commit(runtimeSessionID, session.CommitInput{})
+	out, err := h.manager.Commit(runtimeSessionID, session.CommitInput{IfMatchVersion: req.IfMatchVersion})
 	if err != nil {
-		switch err {
-		case session.ErrSessionNotFound:
+		switch {
+		case errors.Is(err, profile.ErrVersionConflict):
+			types.WriteErr(w, 409, "PROFILE_VERSION_CONFLICT", err.Error())
+			return
+		case errors.Is(err, session.ErrSessionNotFound):
 			types.WriteErr(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error())
 			return
 		default:
@@ -310,13 +360,17 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 }
 
 func (h *SessionController) DeleteSession(w http.ResponseWriter, _ *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "delete_session")
 	if !acquired {
 		return
 	}
 	defer release()
 	if h.browser != nil {
-		_ = h.browser.Close(runtimeSessionID)
+		if err := h.browser.Close(runtimeSessionID); err != nil {
+			h.operations.quarantine(runtimeSessionID)
+			types.WriteErr(w, http.StatusServiceUnavailable, "SESSION_CLOSE_FAILED", "browser cleanup did not complete; inspect lifecycle logs for this session before retrying deletion")
+			return
+		}
 	}
 	h.revokeRuntimeSession(runtimeSessionID)
 	err := h.manager.Delete(runtimeSessionID)
@@ -332,7 +386,7 @@ func (h *SessionController) DeleteSession(w http.ResponseWriter, _ *http.Request
 }
 
 func (h *SessionController) Snapshot(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "snapshot")
 	if !acquired {
 		return
 	}
@@ -341,7 +395,7 @@ func (h *SessionController) Snapshot(w http.ResponseWriter, r *http.Request, run
 		types.WriteErr(w, http.StatusNotImplemented, "PLAYWRIGHT_NOT_AVAILABLE", "browser runtime not configured")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "snapshot") {
 		return
 	}
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
@@ -357,7 +411,7 @@ func (h *SessionController) Snapshot(w http.ResponseWriter, r *http.Request, run
 }
 
 func (h *SessionController) Act(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "act")
 	if !acquired {
 		return
 	}
@@ -371,7 +425,7 @@ func (h *SessionController) Act(w http.ResponseWriter, r *http.Request, runtimeS
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid json body")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "act") {
 		return
 	}
 	if h.hasActiveHandoff(runtimeSessionID) {
@@ -413,7 +467,7 @@ func (h *SessionController) Act(w http.ResponseWriter, r *http.Request, runtimeS
 }
 
 func (h *SessionController) Screenshot(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "screenshot")
 	if !acquired {
 		return
 	}
@@ -427,7 +481,7 @@ func (h *SessionController) Screenshot(w http.ResponseWriter, r *http.Request, r
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid json body")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "screenshot") {
 		return
 	}
 	if req.Ref != nil {
@@ -457,7 +511,7 @@ func (h *SessionController) Screenshot(w http.ResponseWriter, r *http.Request, r
 }
 
 func (h *SessionController) UploadFiles(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "upload_files")
 	if !acquired {
 		return
 	}
@@ -471,7 +525,7 @@ func (h *SessionController) UploadFiles(w http.ResponseWriter, r *http.Request, 
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid json body")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "upload_files") {
 		return
 	}
 	if h.hasActiveHandoff(runtimeSessionID) {
@@ -520,12 +574,12 @@ func (h *SessionController) PageTool(w http.ResponseWriter, r *http.Request, run
 		h.submitPageToolTask(w, r, runtimeSessionID, req)
 		return
 	}
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "page_tool")
 	if !acquired {
 		return
 	}
 	defer release()
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "page_tool") {
 		return
 	}
 	if h.hasActiveHandoff(runtimeSessionID) {
@@ -540,26 +594,33 @@ func (h *SessionController) PageTool(w http.ResponseWriter, r *http.Request, run
 	types.WriteOK(w, http.StatusOK, out)
 }
 
-func (h *SessionController) LiveView(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
-	if !acquired {
-		return
-	}
-	defer release()
+func (h *SessionController) LiveView(w http.ResponseWriter, r *http.Request, id string) {
 	req, ok := h.decodeLiveViewRequest(w, r)
 	if !ok {
 		return
 	}
-	out, err := h.issueViewer(runtimeSessionID, "", req, live.PermissionView)
+	if req.Permission != "" && req.Permission != string(live.PermissionView) {
+		types.WriteErr(w, 400, "INVALID_REQUEST", "live-view is observation only; use handoff/start to request control")
+		return
+	}
+	// Token issuance is short and shares the lifecycle lock, not page execution.
+	// Cleanup marks its transition under this same lock before closing/revoking.
+	h.operations.mu.Lock()
+	defer h.operations.mu.Unlock()
+	if op := h.operations.busy[id]; op != nil && (op.cleanupOnly || op.name == "create_session" || op.name == "commit_session" || op.name == "delete_session" || op.name == "expiry_cleanup") {
+		types.WriteErr(w, 409, "SESSION_BUSY", "browser is starting or closing; observe its current task before opening a viewer")
+		return
+	}
+	out, err := h.issueViewer(id, "", req, live.PermissionView)
 	if err != nil {
 		h.writeLiveErr(w, err)
 		return
 	}
-	types.WriteOK(w, http.StatusOK, out)
+	types.WriteOK(w, 200, out)
 }
 
 func (h *SessionController) StartHandoff(w http.ResponseWriter, r *http.Request, runtimeSessionID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "start_handoff")
 	if !acquired {
 		return
 	}
@@ -600,7 +661,7 @@ func (h *SessionController) StartHandoff(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *SessionController) CompleteHandoff(w http.ResponseWriter, _ *http.Request, runtimeSessionID string, handoffID string) {
-	release, acquired := h.beginOperation(w, runtimeSessionID)
+	release, acquired := h.beginOperation(w, runtimeSessionID, "complete_handoff")
 	if !acquired {
 		return
 	}
@@ -618,7 +679,7 @@ func (h *SessionController) ServeLiveView(w http.ResponseWriter, r *http.Request
 		types.WriteErr(w, http.StatusGone, "LIVE_TOKEN_EXPIRED", "live view token is expired or revoked")
 		return
 	}
-	if !h.touchSession(w, state.RuntimeSessionID) {
+	if !h.touchSession(w, state.RuntimeSessionID, "serve_live_view") {
 		return
 	}
 	if !h.isWebsockifyRequest(r, token) {
@@ -658,7 +719,7 @@ func (h *SessionController) ServePointerEvents(w http.ResponseWriter, r *http.Re
 		types.WriteErr(w, http.StatusGone, "LIVE_TOKEN_EXPIRED", "live view token is expired or revoked")
 		return
 	}
-	if !h.touchSession(w, state.RuntimeSessionID) {
+	if !h.touchSession(w, state.RuntimeSessionID, "serve_pointer_events") {
 		return
 	}
 	runtime, ok := h.browser.(browserPointerRuntime)
@@ -732,7 +793,7 @@ func (h *SessionController) shouldTrackHandoffConnection(r *http.Request, token 
 }
 
 func (h *SessionController) beginHandoffConnection(runtimeSessionID string, handoffID string) {
-	if err := h.manager.Touch(runtimeSessionID); err != nil {
+	if err := h.manager.Touch(runtimeSessionID, "begin_handoff_connection"); err != nil {
 		slog.Debug("touch browserd session on handoff connection", "runtime_session_id", runtimeSessionID, "error", err)
 	}
 	h.handoffsMu.Lock()
@@ -787,6 +848,8 @@ func writeBrowserErr(w http.ResponseWriter, err error) {
 		return
 	}
 	switch {
+	case errors.Is(err, browser.ErrSessionClosing):
+		types.WriteErr(w, http.StatusConflict, "SESSION_CLOSING", "browser cleanup is in progress or failed; inspect lifecycle logs before reusing this session")
 	case errors.Is(err, session.ErrSessionNotFound):
 		types.WriteErr(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error())
 	case errors.Is(err, runtime.ErrSnapshotNotFound):
@@ -855,7 +918,7 @@ func (h *SessionController) issueViewer(runtimeSessionID string, handoffID strin
 	if strings.TrimSpace(h.liveBaseURL) == "" {
 		return liveViewOutput{}, errLiveBaseURLMissing
 	}
-	if err := h.manager.Touch(runtimeSessionID); err != nil {
+	if err := h.manager.Touch(runtimeSessionID, "issue_viewer"); err != nil {
 		return liveViewOutput{}, err
 	}
 	permission := defaultPermission
@@ -931,8 +994,8 @@ func (h *SessionController) revokeRuntimeSession(runtimeSessionID string) {
 	h.tokenStore.RevokeSession(runtimeSessionID)
 }
 
-func (h *SessionController) touchSession(w http.ResponseWriter, runtimeSessionID string) bool {
-	if err := h.manager.Touch(runtimeSessionID); err != nil {
+func (h *SessionController) touchSession(w http.ResponseWriter, runtimeSessionID string, reason string) bool {
+	if err := h.manager.Touch(runtimeSessionID, reason); err != nil {
 		writeBrowserErr(w, err)
 		return false
 	}
@@ -962,33 +1025,42 @@ func (h *SessionController) ReapExpiredSessions(now time.Time) int {
 	// releasing admission control, so neither navigation nor deletion can race.
 	h.operations.mu.Lock()
 	excluded := make([]string, 0, len(h.operations.busy))
-	for id := range h.operations.busy {
+	for id, op := range h.operations.busy {
 		excluded = append(excluded, id)
+		slog.Info("browser session lifecycle", "event", "reap_skipped_busy", "runtime_session_id", id, "operation", op.name, "busy_since", op.startedAt)
 	}
 	expired := h.manager.ClaimExpired(now, excluded...)
 	if h.operations.busy == nil {
-		h.operations.busy = make(map[string]bool)
+		h.operations.busy = make(map[string]*sessionOperation)
 	}
+	releases := make([]func(), 0, len(expired))
 	for _, info := range expired {
-		h.operations.busy[info.RuntimeSessionID] = true
+		op := &sessionOperation{name: "expiry_cleanup", startedAt: now}
+		h.operations.busy[info.RuntimeSessionID] = op
+		releases = append(releases, h.operations.releaseFunc(info.RuntimeSessionID, op))
 	}
 	h.operations.mu.Unlock()
+	reaped := 0
 	for _, info := range expired {
 		runtimeSessionID := info.RuntimeSessionID
 		if h.browser != nil {
 			if err := h.browser.Close(runtimeSessionID); err != nil {
-				slog.Warn("close expired browserd session failed", "runtime_session_id", runtimeSessionID, "error", err)
+				h.operations.quarantine(runtimeSessionID)
+				slog.Error("browser session lifecycle", "event", "expiry_close_failed", "runtime_session_id", runtimeSessionID, "action", "quarantined")
+				continue
 			}
 		}
 		h.revokeRuntimeSession(runtimeSessionID)
 		if err := h.manager.Delete(runtimeSessionID); err != nil && !errors.Is(err, session.ErrSessionNotFound) {
-			slog.Warn("delete expired browserd session failed", "runtime_session_id", runtimeSessionID, "error", err)
+			slog.Warn("browser session lifecycle", "event", "expiry_delete_failed", "runtime_session_id", runtimeSessionID)
+		} else {
+			reaped++
 		}
 	}
-	for _, info := range expired {
-		h.operations.releaseFunc(info.RuntimeSessionID)()
+	for _, release := range releases {
+		release()
 	}
-	return len(expired)
+	return reaped
 }
 
 func (h *SessionController) completeHandoff(runtimeSessionID string, handoffID string) bool {

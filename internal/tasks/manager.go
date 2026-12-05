@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-const maxTasks = 4096
+const maxTasks = 4096    // Active executions, independent of retained results.
+const maxHistory = 65536 // Bounded 24-hour deduplication metadata.
+const maxRetainedResults = 4096
+const maxRetainedBytes = 64 << 20
 const maxResultBytes = 8 << 20
 const retention = 24 * time.Hour
 
@@ -36,6 +39,7 @@ type entry struct {
 	done              chan struct{}
 	requestKey        string
 	sealed            bool
+	resultExpired     bool
 }
 type Manager struct {
 	mu         sync.Mutex
@@ -80,8 +84,17 @@ func (m *Manager) Submit(in Input) (sdk.TaskSubmission, error) {
 		}
 		return sdk.TaskSubmission{BrowserdTaskID: id}, nil
 	}
-	if len(m.entries) >= maxTasks {
-		return sdk.TaskSubmission{}, taskErr("TASK_CAPACITY_EXCEEDED", "browser task capacity reached; finish active tasks and wait for retained results to expire")
+	active := 0
+	for _, e := range m.entries {
+		if e.finished.IsZero() {
+			active++
+		}
+	}
+	if len(m.entries) >= maxHistory {
+		return sdk.TaskSubmission{}, taskErr("TASK_HISTORY_CAPACITY_EXCEEDED", "24-hour deduplication history is full; wait for history expiry before submitting new requests; existing tasks remain observable")
+	}
+	if active >= maxTasks {
+		return sdk.TaskSubmission{}, taskErr("TASK_CAPACITY_EXCEEDED", "browser execution capacity reached; watch or cancel active tasks before submitting another task")
 	}
 	release := func() {}
 	if in.Acquire != nil {
@@ -200,6 +213,7 @@ func (m *Manager) finish(e *entry, state sdk.TaskState, data []byte, failure *sd
 	e.task.Info.SessionUsable = usable
 	e.finished = time.Now()
 	e.task.Info.ElapsedMs = e.finished.Sub(e.started).Milliseconds()
+	m.trimResultsLocked()
 	close(e.done)
 	slog.Info("browser task completed", "browserd_task_id", e.task.BrowserdTaskID, "state", state, "elapsed_ms", e.task.Info.ElapsedMs)
 }
@@ -253,6 +267,9 @@ func (m *Manager) Watch(ctx context.Context, id string, timeoutMs int) (sdk.Task
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if e.resultExpired {
+		return sdk.Task{}, taskErr("TASK_RESULT_EXPIRED", "task finished but its retained result was evicted; do not replay the action; inspect the browser state before creating a different request")
+	}
 	return m.snapshotLocked(e), nil
 }
 func (m *Manager) Cancel(id string) (sdk.Task, error) {
@@ -276,4 +293,42 @@ func (m *Manager) pruneLocked(now time.Time) {
 			delete(m.requests, e.requestKey)
 		}
 	}
+}
+
+// Keep deduplication identity after dropping large results: retries must never
+// re-execute an action merely because its observation payload was evicted.
+func (m *Manager) trimResultsLocked() {
+	count, bytes := 0, 0
+	for _, e := range m.entries {
+		if !e.finished.IsZero() && !e.resultExpired {
+			count++
+			bytes += len(e.task.Info.Result)
+		}
+	}
+	for count > maxRetainedResults || bytes > maxRetainedBytes {
+		var oldest *entry
+		for _, e := range m.entries {
+			if !e.finished.IsZero() && !e.resultExpired && (oldest == nil || e.finished.Before(oldest.finished)) {
+				oldest = e
+			}
+		}
+		if oldest == nil {
+			return
+		}
+		bytes -= len(oldest.task.Info.Result)
+		count--
+		oldest.task.Info.Result = nil
+		oldest.resultExpired = true
+	}
+}
+
+func (m *Manager) ActiveForSession(id string) (sdk.Task, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.entries {
+		if e.task.Info.RuntimeSessionID == id && e.finished.IsZero() {
+			return m.snapshotLocked(e), true
+		}
+	}
+	return sdk.Task{}, false
 }

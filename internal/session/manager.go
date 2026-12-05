@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"os"
 	"path"
@@ -18,8 +19,10 @@ import (
 )
 
 var (
-	ErrInvalidRequest  = errors.New("invalid request")
-	ErrSessionNotFound = errors.New("session not found")
+	ErrProfileInUse      = errors.New("profile is already in use")
+	ErrCleanupIncomplete = errors.New("session cleanup incomplete")
+	ErrInvalidRequest    = errors.New("invalid request")
+	ErrSessionNotFound   = errors.New("session not found")
 )
 
 type CreateInput struct {
@@ -38,7 +41,7 @@ type CreateOutput struct {
 	ResolvedVersion  string `json:"resolvedVersion,omitempty"`
 }
 
-type CommitInput struct{}
+type CommitInput struct{ IfMatchVersion string }
 
 type CommitOutput struct {
 	NewVersion string `json:"newVersion"`
@@ -80,7 +83,7 @@ type Manager interface {
 	Commit(runtimeSessionID string, input CommitInput) (CommitOutput, error)
 	Delete(runtimeSessionID string) error
 	Get(runtimeSessionID string) (SessionInfo, error)
-	Touch(runtimeSessionID string) error
+	Touch(runtimeSessionID string, reason string) error
 	ClaimExpired(now time.Time, excluded ...string) []SessionInfo
 }
 
@@ -92,7 +95,7 @@ type ManagerOptions struct {
 }
 
 type manager struct {
-	profileLocks sync.Map
+	profileLocks map[string]*profileLock
 	mu           sync.Mutex
 	store        profile.Store
 	workdir      string
@@ -134,10 +137,18 @@ func (m *manager) Create(input CreateInput) (CreateOutput, error) {
 	}
 	unlock := m.lockProfile(canonical)
 	defer unlock()
+	m.mu.Lock()
+	for _, active := range m.sessions {
+		if active.ProfilePath == canonical {
+			m.mu.Unlock()
+			return CreateOutput{}, fmt.Errorf("%w: runtimeSessionId=%s; close that session before opening this profile again", ErrProfileInUse, active.RuntimeSessionID)
+		}
+	}
+	m.mu.Unlock()
 	return m.create(input)
 }
 
-func (m *manager) create(input CreateInput) (CreateOutput, error) {
+func (m *manager) create(input CreateInput) (out CreateOutput, retErr error) {
 	profilePath, err := normalizeProfilePath(input.ProfilePath)
 	if err != nil {
 		return CreateOutput{}, ErrInvalidRequest
@@ -159,6 +170,13 @@ func (m *manager) create(input CreateInput) (CreateOutput, error) {
 		return CreateOutput{}, err
 	}
 
+	defer func() {
+		if retErr != nil {
+			if err := os.RemoveAll(sessionRoot); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
 	data, version, found, err := m.store.Get(context.Background(), profilePath)
 	if err != nil {
 		return CreateOutput{}, err
@@ -177,7 +195,7 @@ func (m *manager) create(input CreateInput) (CreateOutput, error) {
 		}
 	}
 
-	out := CreateOutput{
+	out = CreateOutput{
 		RuntimeSessionID: rid,
 		CDPWsURL:         m.cdpBaseURL + "/" + rid,
 		LeaseID:          leaseID,
@@ -200,11 +218,11 @@ func (m *manager) create(input CreateInput) (CreateOutput, error) {
 		ProxyServer:      strings.TrimSpace(input.ProxyServer),
 	}
 	m.mu.Unlock()
+	slog.Info("browser session lifecycle", "event", "created", "runtime_session_id", rid, "ttl_sec", ttl, "last_active_at", now, "expires_at", now.Add(time.Duration(ttl)*time.Second))
 	return out, nil
 }
 
 func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutput, error) {
-	_ = input
 	if strings.TrimSpace(runtimeSessionID) == "" {
 		return CommitOutput{}, ErrInvalidRequest
 	}
@@ -216,6 +234,9 @@ func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutp
 		return CommitOutput{}, ErrSessionNotFound
 	}
 
+	if input.IfMatchVersion != "" && input.IfMatchVersion != s.Version {
+		return CommitOutput{}, profile.ErrVersionConflict
+	}
 	start := time.Now()
 	tmpTGZ := filepath.Join(filepath.Dir(s.ProfileDir), "upload.tgz")
 	if err := profile.PackDirToTGZ(s.ProfileDir, tmpTGZ); err != nil {
@@ -226,7 +247,7 @@ func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutp
 		return CommitOutput{}, err
 	}
 
-	newVersion, err := m.store.Put(context.Background(), s.ProfilePath, buf)
+	newVersion, err := m.store.Put(context.Background(), s.ProfilePath, buf, s.Version)
 	if err != nil {
 		return CommitOutput{}, err
 	}
@@ -286,10 +307,18 @@ func (m *manager) Delete(runtimeSessionID string) error {
 		m.mu.Unlock()
 		return ErrSessionNotFound
 	}
-	delete(m.sessions, runtimeSessionID)
+	s.Closing = true
+	m.sessions[runtimeSessionID] = s
 	m.mu.Unlock()
 
-	_ = os.RemoveAll(filepath.Dir(s.ProfileDir))
+	if err := os.RemoveAll(filepath.Dir(s.ProfileDir)); err != nil {
+		slog.Error("browser session lifecycle", "event", "profile_delete_failed", "runtime_session_id", runtimeSessionID)
+		return err
+	}
+	m.mu.Lock()
+	delete(m.sessions, runtimeSessionID)
+	m.mu.Unlock()
+	slog.Info("browser session lifecycle", "event", "deleted", "runtime_session_id", runtimeSessionID)
 	return nil
 }
 
@@ -308,7 +337,7 @@ func (m *manager) Get(runtimeSessionID string) (SessionInfo, error) {
 	return sessionInfoFromRuntime(s), nil
 }
 
-func (m *manager) Touch(runtimeSessionID string) error {
+func (m *manager) Touch(runtimeSessionID string, reason string) error {
 	if strings.TrimSpace(runtimeSessionID) == "" {
 		return ErrInvalidRequest
 	}
@@ -324,6 +353,7 @@ func (m *manager) Touch(runtimeSessionID string) error {
 	s.LastActiveAt = now
 	s.ExpiresAt = now.Add(time.Duration(s.TTLSeconds) * time.Second)
 	m.sessions[runtimeSessionID] = s
+	slog.Info("browser session lifecycle", "event", "renewed", "runtime_session_id", runtimeSessionID, "reason", reason, "ttl_sec", s.TTLSeconds, "last_active_at", s.LastActiveAt, "expires_at", s.ExpiresAt)
 	return nil
 }
 
@@ -338,6 +368,7 @@ func (m *manager) ClaimExpired(now time.Time, excluded ...string) []SessionInfo 
 			continue
 		}
 		s.Closing = true
+		slog.Info("browser session lifecycle", "event", "expiry_claimed", "runtime_session_id", id, "ttl_sec", s.TTLSeconds, "last_active_at", s.LastActiveAt, "expires_at", s.ExpiresAt, "observed_at", now)
 		m.sessions[id] = s
 		expired = append(expired, sessionInfoFromRuntime(s))
 	}
@@ -389,13 +420,46 @@ func (m *manager) WithExclusiveProfile(input CreateInput, fn func(string) error)
 	if err != nil {
 		return err
 	}
-	defer m.Delete(out.RuntimeSessionID)
-	return fn(out.RuntimeSessionID)
+	callbackErr := fn(out.RuntimeSessionID)
+	if errors.Is(callbackErr, ErrCleanupIncomplete) {
+		m.mu.Lock()
+		if current, exists := m.sessions[out.RuntimeSessionID]; exists {
+			current.Closing = true
+			m.sessions[out.RuntimeSessionID] = current
+		}
+		m.mu.Unlock()
+		slog.Error("browser session lifecycle", "event", "profile_transfer_cleanup_failed", "runtime_session_id", out.RuntimeSessionID, "action", "quarantined")
+		return callbackErr
+	}
+	return errors.Join(callbackErr, m.Delete(out.RuntimeSessionID))
+}
+
+type profileLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func (m *manager) lockProfile(path string) func() {
-	value, _ := m.profileLocks.LoadOrStore(strings.TrimSpace(path), new(sync.Mutex))
-	mutex := value.(*sync.Mutex)
-	mutex.Lock()
-	return mutex.Unlock
+	path = strings.TrimSpace(path)
+	m.mu.Lock()
+	if m.profileLocks == nil {
+		m.profileLocks = map[string]*profileLock{}
+	}
+	entry := m.profileLocks[path]
+	if entry == nil {
+		entry = &profileLock{}
+		m.profileLocks[path] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.profileLocks, path)
+		}
+	}
 }

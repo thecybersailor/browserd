@@ -17,6 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -o /out/
 
 FROM alpine:3.20
 RUN apk add --no-cache \
+    tini \
     chromium \
     xvfb \
     openbox \
@@ -37,4 +38,4 @@ WORKDIR /app
 COPY --from=builder /out/browserd /app/browserd
 ENV CHROME_BIN=/usr/bin/chromium-browser
 EXPOSE 7011
-ENTRYPOINT ["/app/browserd"]
+ENTRYPOINT ["/sbin/tini", "--", "/app/browserd"]

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -176,8 +177,12 @@ func (s *Service) TransferProfile(parent context.Context, in ProfileTransferInpu
 	// The same lock orders legacy Cookie updates before transfer and advances its revision.
 	s.cookiesMu.Lock()
 	defer s.cookiesMu.Unlock()
-	err := mgr.WithExclusiveProfile(session.CreateInput{ProfilePath: in.ProfilePath, Fingerprint: in.Fingerprint, TTLSeconds: 300, ProxyServer: "http://127.0.0.1:9"}, func(id string) error {
-		defer s.Close(id)
+	err := mgr.WithExclusiveProfile(session.CreateInput{ProfilePath: in.ProfilePath, Fingerprint: in.Fingerprint, TTLSeconds: 300, ProxyServer: "http://127.0.0.1:9"}, func(id string) (callbackErr error) {
+		defer func() {
+			if closeErr := s.Close(id); closeErr != nil {
+				callbackErr = errors.Join(callbackErr, fmt.Errorf("%w: %w", session.ErrCleanupIncomplete, closeErr))
+			}
+		}()
 		info, err := s.sessions.Get(id)
 		if err != nil {
 			return err

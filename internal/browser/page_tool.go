@@ -155,7 +155,7 @@ func (s *Service) pageToolKeyboard(runtimeSessionID string, method string, paylo
 	switch method {
 	case "keyboard.type":
 		text := stringPayload(payload, "text", "")
-		if text == "" {
+		if text == "" && method != "element.fill" {
 			return nil, ErrInvalidRequest
 		}
 		if err := trustedInsertText(ctx, text); err != nil {
@@ -186,7 +186,7 @@ func (s *Service) pageToolKeyboard(runtimeSessionID string, method string, paylo
 		}
 	case "keyboard.insertText":
 		text := stringPayload(payload, "text", "")
-		if text == "" {
+		if text == "" && method != "element.fill" {
 			return nil, ErrInvalidRequest
 		}
 		if err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
@@ -305,7 +305,7 @@ func (s *Service) pageToolElementAction(runtimeSessionID string, method string, 
 			text = input.Value
 			input.Clear = true
 		}
-		if text == "" {
+		if text == "" && method != "element.fill" {
 			return nil, ErrInvalidRequest
 		}
 		if err := s.trustedClickTarget(ctx, runtimeSessionID, resolved, input); err != nil {
@@ -314,7 +314,7 @@ func (s *Service) pageToolElementAction(runtimeSessionID string, method string, 
 		if input.Clear {
 			before, _ := planTextInputKeys(true, false)
 			for _, key := range before {
-				if err := keyEventAction(key).Do(ctx); err != nil {
+				if err := chromedp.Run(ctx, keyEventAction(key)); err != nil {
 					return nil, fmt.Errorf("%w: %v", ErrActionFailed, err)
 				}
 			}
@@ -330,7 +330,7 @@ func (s *Service) pageToolElementAction(runtimeSessionID string, method string, 
 		if err := s.trustedClickTarget(ctx, runtimeSessionID, resolved, input); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrActionFailed, err)
 		}
-		if err := keyEventAction(textInputKey{Key: encoded}).Do(ctx); err != nil {
+		if err := chromedp.Run(ctx, keyEventAction(textInputKey{Key: encoded})); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrActionFailed, err)
 		}
 	default:

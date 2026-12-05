@@ -180,7 +180,7 @@ func (f *fakeSessionManager) Get(_ string) (session.SessionInfo, error) {
 	return f.getOut, nil
 }
 
-func (f *fakeSessionManager) Touch(runtimeSessionID string) error {
+func (f *fakeSessionManager) Touch(runtimeSessionID string, _ string) error {
 	f.touchCalls = append(f.touchCalls, runtimeSessionID)
 	if f.touchErr != nil {
 		return f.touchErr
@@ -789,7 +789,7 @@ func TestCommitSession_DoesNotRequireIfMatchVersion(t *testing.T) {
 }
 
 func TestCommitSession_DoesNotCommitWhenCheckpointFails(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}}
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
 	browserRuntime := &fakeBrowserRuntime{checkpointErr: browser.ErrProfileCheckpointFailed}
 	handler := controller.NewSessionController(manager, browserRuntime, "ws://browserd:9222/devtools/browser")
 
@@ -813,7 +813,7 @@ func TestCommitSession_DoesNotCommitWhenCheckpointFails(t *testing.T) {
 }
 
 func TestCommitSession_DeletesRuntimeSessionAfterSuccessfulCommit(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}}
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
 	browserRuntime := &fakeBrowserRuntime{}
 	handler := controller.NewSessionController(manager, browserRuntime, "ws://browserd:9222/devtools/browser")
 
@@ -830,8 +830,8 @@ func TestCommitSession_DeletesRuntimeSessionAfterSuccessfulCommit(t *testing.T) 
 	}
 }
 
-func TestCommitSession_IgnoresIfMatchVersionField(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}}
+func TestCommitSession_RejectsStaleVersionBeforeCheckpoint(t *testing.T) {
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
 	handler := controller.NewSessionController(manager, &fakeBrowserRuntime{}, "ws://browserd:9222/devtools/browser")
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"stale"}`)))
@@ -839,11 +839,11 @@ func TestCommitSession_IgnoresIfMatchVersionField(t *testing.T) {
 	rr := httptest.NewRecorder()
 	handler.CommitSession(rr, req, "rt_1")
 
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d body=%s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d body=%s", rr.Code, rr.Body.String())
 	}
-	if len(manager.commitCalls) != 1 {
-		t.Fatalf("expected one commit call, got %+v", manager.commitCalls)
+	if len(manager.commitCalls) != 0 {
+		t.Fatalf("stale version must not commit, got %+v", manager.commitCalls)
 	}
 }
 
@@ -2003,4 +2003,8 @@ func runBrowserTask(t *testing.T, h *controller.SessionController, submit func(h
 		rr.Code = 400
 	}
 	json.NewEncoder(rr.Body).Encode(map[string]any{"data": nil, "error": failure})
+}
+
+func (f *fakeBrowserRuntime) PrepareSessionContext(_ context.Context, id string) error {
+	return f.PrepareSession(id)
 }

@@ -62,7 +62,7 @@ func (f fakeUploadSessionManager) Get(string) (session.SessionInfo, error) {
 	return f.info, nil
 }
 
-func (f fakeUploadSessionManager) Touch(string) error {
+func (f fakeUploadSessionManager) Touch(string, string) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -175,7 +175,7 @@ func TestWaitForDevToolsWS_ReturnsWebSocketURLFromActivePortFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := waitForDevToolsWS(dir, 200*time.Millisecond)
+	got, err := waitForDevToolsWS(context.Background(), dir, 200*time.Millisecond)
 	if err != nil {
 		t.Fatalf("expected ready websocket, got %v", err)
 	}
