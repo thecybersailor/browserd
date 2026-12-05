@@ -4,7 +4,7 @@
 
 ## 当前能力（V1）
 - `POST /v1/sessions`
-- `POST /v1/sessions/{runtimeSessionId}/commit`
+- `POST /v1/sessions/{runtimeSessionId}/profile-candidate`
 - `DELETE /v1/sessions/{runtimeSessionId}`
 - `POST /v1/sessions/{runtimeSessionId}/cookies/import`
 - `POST /v1/profiles/cookies`
@@ -12,7 +12,7 @@
 - `GET /v1/sessions/{runtimeSessionId}/snapshot`
 - `POST /v1/sessions/{runtimeSessionId}/act`
 - `POST /v1/sessions/{runtimeSessionId}/screenshot`
-- profile 存储约定：每个 BrowserSession 单文件 `profile.tgz`（同 key 覆盖）
+- profile 存储约定：读取 Host 数据库指定的 `profile.tgz`；保存写入带内容 SHA-256 的不可变候选路径，由 Host 原子切换数据库路径（不覆盖旧对象）
 
 ## 本地运行
 ```bash
@@ -89,13 +89,16 @@ Content-Type: application/json
 
 ### Commit
 ```http
-POST /v1/sessions/{runtimeSessionId}/commit
+POST /v1/sessions/{runtimeSessionId}/profile-candidate
 Content-Type: application/json
 
 {
-  "ifMatchVersion": "v0"
+  "ifMatchVersion": "v0",
+  "candidatePrefix": "/browser-sessions/t_1/c_1/bs_1/versions/<Host-reserved-operation-id>"
 }
 ```
+
+返回 `profilePath`、`newVersion`（内容 SHA-256）、`bytes`、`durationMs`，仅表示候选对象已上传。Host 必须按会话打开时的路径对数据库做原子条件更新后，才能向用户确认保存成功。旧 `/commit` 和 `/v1/profiles/import` 写接口已移除；导入使用 `/v1/profiles/import-candidate` 并携带同样的 `candidatePrefix`。详见 [OSS profile 发布协议](docs/ops/profile-publication.md)。
 
 ### Delete
 ```http

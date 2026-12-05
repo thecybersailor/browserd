@@ -778,7 +778,7 @@ func TestCommitSession_DoesNotRequireIfMatchVersion(t *testing.T) {
 	_ = json.Unmarshal(crr.Body.Bytes(), &cbody)
 	rid := cbody["data"].(map[string]any)["runtimeSessionId"].(string)
 
-	commit := []byte(`{}`)
+	commit := []byte(`{"candidatePrefix":"/browser-sessions/t_1/c_1/bs_1/versions/1234567890abcdef"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+rid+"/commit", bytes.NewReader(commit))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
@@ -789,11 +789,11 @@ func TestCommitSession_DoesNotRequireIfMatchVersion(t *testing.T) {
 }
 
 func TestCommitSession_DoesNotCommitWhenCheckpointFails(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1", ProfilePath: "/test/profile.tgz"}}
 	browserRuntime := &fakeBrowserRuntime{checkpointErr: browser.ErrProfileCheckpointFailed}
 	handler := controller.NewSessionController(manager, browserRuntime, "ws://browserd:9222/devtools/browser")
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"v1"}`)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"v1","candidatePrefix":"/test/versions/1234567890abcdef"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	handler.CommitSession(rr, req, "rt_1")
@@ -813,11 +813,11 @@ func TestCommitSession_DoesNotCommitWhenCheckpointFails(t *testing.T) {
 }
 
 func TestCommitSession_DeletesRuntimeSessionAfterSuccessfulCommit(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1", ProfilePath: "/test/profile.tgz"}}
 	browserRuntime := &fakeBrowserRuntime{}
 	handler := controller.NewSessionController(manager, browserRuntime, "ws://browserd:9222/devtools/browser")
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"v1"}`)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"v1","candidatePrefix":"/test/versions/1234567890abcdef"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	handler.CommitSession(rr, req, "rt_1")
@@ -831,7 +831,7 @@ func TestCommitSession_DeletesRuntimeSessionAfterSuccessfulCommit(t *testing.T) 
 }
 
 func TestCommitSession_RejectsStaleVersionBeforeCheckpoint(t *testing.T) {
-	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1"}}
+	manager := &fakeSessionManager{commitOut: session.CommitOutput{NewVersion: "v2"}, getOut: session.SessionInfo{Version: "v1", ProfilePath: "/test/profile.tgz"}}
 	handler := controller.NewSessionController(manager, &fakeBrowserRuntime{}, "ws://browserd:9222/devtools/browser")
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/rt_1/commit", bytes.NewReader([]byte(`{"ifMatchVersion":"stale"}`)))
@@ -2010,3 +2010,5 @@ func (f *fakeBrowserRuntime) PrepareSessionContext(_ context.Context, id string)
 }
 
 func (f *fakeSessionManager) MarkClosing(string) error { return nil }
+
+func (f *fakeSessionManager) BeginSave(string) error { return nil }

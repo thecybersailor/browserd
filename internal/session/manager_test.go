@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func testFingerprintConfig() fingerprint.Config {
 	}
 }
 
-func TestManager_CreateAndCommit_UsesSingleProfileTGZKey(t *testing.T) {
+func TestManager_CreateAndCommit_WritesImmutableCandidate(t *testing.T) {
 	tmp := t.TempDir()
 	seedDir := filepath.Join(tmp, "seed")
 	if err := os.MkdirAll(seedDir, 0o755); err != nil {
@@ -73,14 +74,14 @@ func TestManager_CreateAndCommit_UsesSingleProfileTGZKey(t *testing.T) {
 		t.Fatalf("resolvedVersion mismatch: %s", out.ResolvedVersion)
 	}
 
-	commitOut, err := mgr.Commit(out.RuntimeSessionID, CommitInput{})
+	commitOut, err := mgr.Commit(out.RuntimeSessionID, CommitInput{CandidatePrefix: path.Dir(profilePath) + "/versions/1234567890abcdef"})
 	if err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if commitOut.NewVersion == "" {
 		t.Fatalf("expected newVersion")
 	}
-	if store.LastPutPath() != profilePath {
+	if store.LastPutPath() == profilePath {
 		t.Fatalf("last put path mismatch: %s", store.LastPutPath())
 	}
 }
@@ -110,10 +111,10 @@ func TestManager_CreateAcceptsLogicalProfilePath(t *testing.T) {
 		t.Fatalf("profile path mismatch: %s", info.ProfilePath)
 	}
 
-	if _, err := mgr.Commit(out.RuntimeSessionID, CommitInput{}); err != nil {
+	if _, err := mgr.Commit(out.RuntimeSessionID, CommitInput{CandidatePrefix: path.Dir(profilePath) + "/versions/1234567890abcdef"}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if store.LastPutPath() != profilePath {
+	if store.LastPutPath() == profilePath {
 		t.Fatalf("last put path mismatch: %s", store.LastPutPath())
 	}
 }
@@ -156,7 +157,7 @@ func TestManager_CreateIgnoresExpectedVersionAndUsesStoredProfile(t *testing.T) 
 	}
 }
 
-func TestManager_CommitOverwritesProfileWithoutIfMatchVersion(t *testing.T) {
+func TestManager_CommitPreservesSourceWithoutIfMatchVersion(t *testing.T) {
 	tmp := t.TempDir()
 	store := profile.NewMemoryStore()
 	profilePath := "/browser-sessions/t2/c2/s2/profile.tgz"
@@ -190,7 +191,7 @@ func TestManager_CommitOverwritesProfileWithoutIfMatchVersion(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	commitOut, err := mgr.Commit(out.RuntimeSessionID, CommitInput{})
+	commitOut, err := mgr.Commit(out.RuntimeSessionID, CommitInput{CandidatePrefix: path.Dir(profilePath) + "/versions/1234567890abcdef"})
 	if err != nil {
 		t.Fatalf("commit must overwrite profile without a version guard: %v", err)
 	}

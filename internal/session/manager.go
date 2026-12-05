@@ -41,15 +41,21 @@ type CreateOutput struct {
 	ResolvedVersion  string `json:"resolvedVersion,omitempty"`
 }
 
-type CommitInput struct{ IfMatchVersion string }
+type CommitInput struct {
+	Context         context.Context
+	IfMatchVersion  string
+	CandidatePrefix string
+}
 
 type CommitOutput struct {
-	NewVersion string `json:"newVersion"`
-	Bytes      int64  `json:"bytes"`
-	DurationMs int64  `json:"durationMs"`
+	ProfilePath string `json:"profilePath"`
+	NewVersion  string `json:"newVersion"`
+	Bytes       int64  `json:"bytes"`
+	DurationMs  int64  `json:"durationMs"`
 }
 
 type SessionInfo struct {
+	Saving           bool
 	ProfileTransfer  bool
 	RuntimeSessionID string
 	ProfilePath      string
@@ -64,6 +70,7 @@ type SessionInfo struct {
 }
 
 type runtimeSession struct {
+	Saving           bool
 	ProfileTransfer  bool
 	RuntimeSessionID string
 	ProfilePath      string
@@ -81,6 +88,7 @@ type runtimeSession struct {
 type Manager interface {
 	Create(input CreateInput) (CreateOutput, error)
 	Commit(runtimeSessionID string, input CommitInput) (CommitOutput, error)
+	BeginSave(runtimeSessionID string) error
 	MarkClosing(runtimeSessionID string) error
 	Delete(runtimeSessionID string) error
 	Get(runtimeSessionID string) (SessionInfo, error)
@@ -223,6 +231,23 @@ func (m *manager) create(input CreateInput) (out CreateOutput, retErr error) {
 	return out, nil
 }
 
+// BeginSave fences browser recreation while keeping the closed profile available
+// for upload retries. Closing/expiry still wins and prevents further saves.
+func (m *manager) BeginSave(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.sessions[id]
+	if !ok || current.Closing {
+		return ErrSessionNotFound
+	}
+	if !current.Saving {
+		current.Saving = true
+		m.sessions[id] = current
+		slog.Info("browser session lifecycle", "event", "save_started", "runtime_session_id", id)
+	}
+	return nil
+}
+
 func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutput, error) {
 	if strings.TrimSpace(runtimeSessionID) == "" {
 		return CommitOutput{}, ErrInvalidRequest
@@ -238,6 +263,12 @@ func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutp
 	if input.IfMatchVersion != "" && input.IfMatchVersion != s.Version {
 		return CommitOutput{}, profile.ErrVersionConflict
 	}
+	if err := profile.ValidateCandidatePrefix(s.ProfilePath, input.CandidatePrefix); err != nil {
+		return CommitOutput{}, err
+	}
+	if err := m.BeginSave(runtimeSessionID); err != nil {
+		return CommitOutput{}, err
+	}
 	start := time.Now()
 	tmpTGZ := filepath.Join(filepath.Dir(s.ProfileDir), "upload.tgz")
 	if err := profile.PackDirToTGZ(s.ProfileDir, tmpTGZ); err != nil {
@@ -248,22 +279,24 @@ func (m *manager) Commit(runtimeSessionID string, input CommitInput) (CommitOutp
 		return CommitOutput{}, err
 	}
 
-	newVersion, err := m.store.Put(context.Background(), s.ProfilePath, buf, s.Version)
+	target := profile.CandidatePath(input.CandidatePrefix, buf)
+	ctx := input.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	newVersion, err := m.store.PutImmutable(ctx, target, buf)
 	if err != nil {
 		return CommitOutput{}, err
 	}
-
-	m.mu.Lock()
-	if current, ok := m.sessions[runtimeSessionID]; ok && !current.Closing {
-		current.Version = newVersion
-		m.sessions[runtimeSessionID] = current
-	}
-	m.mu.Unlock()
+	// The loaded path/version remain unchanged: only Host can publish this candidate.
 
 	return CommitOutput{
-		NewVersion: newVersion,
-		Bytes:      int64(len(buf)),
-		DurationMs: time.Since(start).Milliseconds(),
+		ProfilePath: target,
+		NewVersion:  newVersion,
+		Bytes:       int64(len(buf)),
+		DurationMs:  time.Since(start).Milliseconds(),
 	}, nil
 }
 
@@ -405,6 +438,7 @@ func normalizeTTLSeconds(ttl int) int {
 
 func sessionInfoFromRuntime(s runtimeSession) SessionInfo {
 	return SessionInfo{
+		Saving:           s.Saving,
 		ProfileTransfer:  s.ProfileTransfer,
 		RuntimeSessionID: s.RuntimeSessionID,
 		ProfilePath:      s.ProfilePath,

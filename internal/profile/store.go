@@ -9,5 +9,5 @@ var ErrVersionConflict = errors.New("profile version changed; reopen the browser
 
 type Store interface {
 	Get(ctx context.Context, path string) (data []byte, version string, found bool, err error)
-	Put(ctx context.Context, path string, data []byte, expectedVersion string) (newVersion string, err error)
+	PutImmutable(ctx context.Context, path string, data []byte) (newVersion string, err error)
 }

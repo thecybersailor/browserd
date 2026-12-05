@@ -78,36 +78,24 @@ func (s *S3Store) Get(ctx context.Context, path string) (data []byte, version st
 	if err != nil {
 		return nil, "", false, err
 	}
-	return body, trimETag(obj.ETag), true, nil
+	return body, fileStoreVersion(body), true, nil
 }
 
-func (s *S3Store) Put(ctx context.Context, path string, data []byte, expectedVersion string) (string, error) {
-	key, err := parseS3ProfilePath(path)
+// PutImmutable uses standard OSS-compatible PUT. The content hash in the key
+// makes retries safe, including concurrent retries after a lost response.
+func (s *S3Store) PutImmutable(ctx context.Context, target string, data []byte) (string, error) {
+	if err := validateImmutable(target, data); err != nil {
+		return "", err
+	}
+	key, err := parseS3ProfilePath(target)
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(expectedVersion) == "" {
-		return "", ErrVersionConflict
-	}
-	input := &s3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentLength: aws.Int64(int64(len(data)))}
-	if expectedVersion == "new" {
-		input.IfNoneMatch = aws.String("*")
-	} else {
-		input.IfMatch = aws.String("\"" + expectedVersion + "\"")
-	}
-	out, err := s.client.PutObject(ctx, input)
+	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentLength: aws.Int64(int64(len(data)))})
 	if err != nil {
-		var api smithy.APIError
-		if errors.As(err, &api) && (api.ErrorCode() == "PreconditionFailed" || api.ErrorCode() == "ConditionalRequestConflict") {
-			return "", ErrVersionConflict
-		}
 		return "", err
 	}
-	version := trimETag(out.ETag)
-	if version == "" {
-		return "", fmt.Errorf("profile write returned no ETag; outcome is unknown, inspect stored profile before retrying")
-	}
-	return version, nil
+	return fileStoreVersion(data), nil
 }
 
 func parseS3ProfilePath(value string) (string, error) {

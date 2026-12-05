@@ -103,7 +103,7 @@ checks.append({'case': 'ttl_expiry', 'session_id': sid,
 # Checkpoint shares the same process Wait with Close and must remain compatible.
 sid = create(60)
 started = time.monotonic()
-status, result = request('POST', '/v1/sessions/' + sid + '/commit', {})
+status, result = request('POST', '/v1/sessions/' + sid + '/profile-candidate', {'candidatePrefix': '/cleanup-test/versions/' + sid})
 assert status == 200, (status, result)
 assert not os.path.exists('/tmp/browserd/sessions/' + sid)
 assert_reaped()

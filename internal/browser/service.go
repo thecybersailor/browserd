@@ -495,8 +495,11 @@ func (s *Service) Checkpoint(runtimeSessionID string) error {
 	s.mu.Lock()
 	closing, startErr := b.closing, b.startErr
 	s.mu.Unlock()
-	if closing || startErr != nil {
-		return fmt.Errorf("%w: %w", ErrProfileCheckpointFailed, errors.Join(ErrSessionClosing, startErr))
+	if startErr != nil {
+		return fmt.Errorf("%w: %w", ErrProfileCheckpointFailed, startErr)
+	}
+	if closing {
+		return s.Close(runtimeSessionID)
 	}
 	if err := s.closeBrowserGracefully(b, 15*time.Second); err != nil {
 		return fmt.Errorf("%w: %v", ErrProfileCheckpointFailed, err)
@@ -2372,6 +2375,10 @@ func (s *Service) startBrowser(runtimeSessionID string, ab *activeBrowser) error
 	if err != nil {
 		return err
 	}
+	if info.Saving {
+		return ErrSessionClosing
+	}
+
 	if err := ab.rootCtx.Err(); err != nil {
 		return err
 	}

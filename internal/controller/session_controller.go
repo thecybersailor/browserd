@@ -136,7 +136,8 @@ type createSessionRequest struct {
 }
 
 type commitSessionRequest struct {
-	IfMatchVersion string `json:"ifMatchVersion,omitempty"`
+	CandidatePrefix string `json:"candidatePrefix"`
+	IfMatchVersion  string `json:"ifMatchVersion,omitempty"`
 }
 
 type navigateRequest = browserdclient.NavigateInput
@@ -332,6 +333,19 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	info, err := h.manager.Get(runtimeSessionID)
+	if err != nil {
+		types.WriteErr(w, 404, "SESSION_NOT_FOUND", err.Error())
+		return
+	}
+	if err := profile.ValidateCandidatePrefix(info.ProfilePath, req.CandidatePrefix); err != nil {
+		types.WriteErr(w, 400, "INVALID_REQUEST", err.Error())
+		return
+	}
+	if err := h.manager.BeginSave(runtimeSessionID); err != nil {
+		types.WriteErr(w, 404, "SESSION_NOT_FOUND", err.Error())
+		return
+	}
 	if h.browser != nil {
 		if err := h.browser.Checkpoint(runtimeSessionID); err != nil {
 			types.WriteErr(w, http.StatusServiceUnavailable, "PROFILE_CHECKPOINT_FAILED", err.Error())
@@ -339,7 +353,7 @@ func (h *SessionController) CommitSession(w http.ResponseWriter, r *http.Request
 		}
 	}
 	h.revokeRuntimeSession(runtimeSessionID)
-	out, err := h.manager.Commit(runtimeSessionID, session.CommitInput{IfMatchVersion: req.IfMatchVersion})
+	out, err := h.manager.Commit(runtimeSessionID, session.CommitInput{Context: r.Context(), IfMatchVersion: req.IfMatchVersion, CandidatePrefix: req.CandidatePrefix})
 	if err != nil {
 		switch {
 		case errors.Is(err, profile.ErrVersionConflict):

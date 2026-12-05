@@ -46,10 +46,23 @@ func TestSeparateManagersCannotOverwriteStaleProfile(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(info.ProfileDir, "winner"), []byte("A"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.Commit(sa.RuntimeSessionID, CommitInput{}); err != nil {
+	if _, err = a.Commit(sa.RuntimeSessionID, CommitInput{CandidatePrefix: "/whitebox/shared/versions/1234567890abcdef"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = b.Commit(sb.RuntimeSessionID, CommitInput{}); err == nil {
-		t.Fatal("stale writer replaced winner")
+	if _, err = b.Commit(sb.RuntimeSessionID, CommitInput{CandidatePrefix: "/whitebox/shared/versions/abcdef1234567890"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitRejectsMissingOrForeignCandidatePrefix(t *testing.T) {
+	m := NewManager(ManagerOptions{Workdir: t.TempDir()})
+	out, err := m.Create(CreateInput{ProfilePath: "/test/profile.tgz", Fingerprint: testFingerprintConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", "/other/versions/1234567890abcdef", "/test/versions/../1234567890abcdef"} {
+		if _, err := m.Commit(out.RuntimeSessionID, CommitInput{CandidatePrefix: prefix}); err == nil {
+			t.Fatalf("accepted prefix %q", prefix)
+		}
 	}
 }
