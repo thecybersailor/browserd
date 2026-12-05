@@ -63,16 +63,6 @@ func (s *S3Store) Get(ctx context.Context, path string) (data []byte, version st
 	if err != nil {
 		return nil, "", false, err
 	}
-	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		if isS3NotFound(err) {
-			return nil, "", false, nil
-		}
-		return nil, "", false, err
-	}
 	obj, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
@@ -88,32 +78,24 @@ func (s *S3Store) Get(ctx context.Context, path string) (data []byte, version st
 	if err != nil {
 		return nil, "", false, err
 	}
-	return body, trimETag(head.ETag), true, nil
+	return body, fileStoreVersion(body), true, nil
 }
 
-func (s *S3Store) Put(ctx context.Context, path string, data []byte) (newVersion string, err error) {
-	key, err := parseS3ProfilePath(path)
+// PutImmutable uses standard OSS-compatible PUT. The content hash in the key
+// makes retries safe, including concurrent retries after a lost response.
+func (s *S3Store) PutImmutable(ctx context.Context, target string, data []byte) (string, error) {
+	if err := validateImmutable(target, data); err != nil {
+		return "", err
+	}
+	key, err := parseS3ProfilePath(target)
 	if err != nil {
 		return "", err
 	}
-
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(s.bucket),
-		Key:           aws.String(key),
-		Body:          bytes.NewReader(data),
-		ContentLength: aws.Int64(int64(len(data))),
-	})
+	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentLength: aws.Int64(int64(len(data)))})
 	if err != nil {
 		return "", err
 	}
-	after, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		return "", err
-	}
-	return trimETag(after.ETag), nil
+	return fileStoreVersion(data), nil
 }
 
 func parseS3ProfilePath(value string) (string, error) {

@@ -29,7 +29,7 @@ func (h *SessionController) ImportCookies(w http.ResponseWriter, r *http.Request
 		types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "supply 1 to 1000 cookies")
 		return
 	}
-	if !h.touchSession(w, runtimeSessionID) {
+	if !h.touchSession(w, runtimeSessionID, "import_cookies") {
 		return
 	}
 	var count int

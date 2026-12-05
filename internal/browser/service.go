@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"browserd/internal/assets"
@@ -39,6 +41,7 @@ import (
 )
 
 var (
+	ErrSessionClosing          = errors.New("session closing")
 	ErrInvalidRequest          = errors.New("invalid request")
 	ErrInvalidKey              = errors.New("invalid key")
 	ErrSnapshotFailed          = errors.New("snapshot failed")
@@ -235,6 +238,8 @@ type WaitForOutput struct {
 }
 
 type Service struct {
+	startupSlots    chan struct{}
+	maxBrowsers     int
 	cookiesMu       sync.Mutex
 	cookieRevisions map[string]int64
 	navigatePage    func(context.Context, string) (NavigateOutput, error)
@@ -276,14 +281,28 @@ type ProxyHopOptions struct {
 }
 
 type ServiceOptions struct {
-	Sessions    session.Manager
-	State       *browserrt.State
-	Assets      assets.Store
-	AssetBucket string
-	ProxyHop    ProxyHopOptions
+	MaxBrowsers         int
+	MaxConcurrentStarts int
+	Sessions            session.Manager
+	State               *browserrt.State
+	Assets              assets.Store
+	AssetBucket         string
+	ProxyHop            ProxyHopOptions
 }
 
+const browserCloseTimeout = 10 * time.Second
+
 type activeBrowser struct {
+	// Startup owns resource fields until startDone closes. Close cancels startup
+	// and waits for that handoff before touching any partially created resources.
+	closing     bool // guarded by Service.mu
+	startDone   chan struct{}
+	startErr    error
+	close       *browserCloseAttempt // guarded by Service.mu
+	waitOnce    sync.Once
+	processDone chan struct{}
+	processErr  error
+
 	cmd          *exec.Cmd
 	live         *LiveRuntime
 	wsURL        string
@@ -294,6 +313,13 @@ type activeBrowser struct {
 	pageCtx      context.Context
 	pageCancel   context.CancelFunc
 	proxyAdapter *localProxyAdapter
+}
+
+// An immutable result per attempt lets concurrent callers share cleanup while
+// a later explicit Close can recheck resources left quarantined by a timeout.
+type browserCloseAttempt struct {
+	done chan struct{}
+	err  error
 }
 
 type snapshotRuntimeEnvelope struct {
@@ -315,7 +341,14 @@ func NewServiceWithOptions(opts ServiceOptions) *Service {
 	if state == nil {
 		state = browserrt.NewState()
 	}
+	if opts.MaxBrowsers <= 0 {
+		opts.MaxBrowsers = defaultBrowserCapacity()
+	}
+	if opts.MaxConcurrentStarts <= 0 {
+		opts.MaxConcurrentStarts = 1
+	}
 	svc := &Service{
+		startupSlots: make(chan struct{}, opts.MaxConcurrentStarts), maxBrowsers: opts.MaxBrowsers,
 		sessions:           opts.Sessions,
 		state:              state,
 		assets:             opts.Assets,
@@ -335,22 +368,112 @@ func NewServiceWithOptions(opts ServiceOptions) *Service {
 	return svc
 }
 
+func (s *Service) PrepareSessionContext(ctx context.Context, runtimeSessionID string) error {
+	_, err := s.ensureBrowserContext(ctx, runtimeSessionID)
+	return err
+}
 func (s *Service) PrepareSession(runtimeSessionID string) error {
 	_, err := s.ensureBrowser(runtimeSessionID)
 	return err
 }
 
 func (s *Service) Close(runtimeSessionID string) error {
-	b, ok := s.removeActiveBrowser(runtimeSessionID)
-	if !ok {
+	ctx, cancel := context.WithTimeout(context.Background(), browserCloseTimeout)
+	defer cancel()
+	return s.closeWithContext(ctx, runtimeSessionID)
+}
+
+func (s *Service) closeWithContext(ctx context.Context, id string) error {
+	s.mu.Lock()
+	b := s.browsers[id]
+	if b == nil {
+		s.mu.Unlock()
+		if s.state != nil {
+			s.state.DeleteSession(id)
+		}
 		return nil
 	}
-	if b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
-		_, _ = b.cmd.Process.Wait()
+	b.closing = true
+	attempt := b.close
+	if attempt != nil {
+		select {
+		case <-attempt.done:
+			if attempt.err != nil {
+				attempt = nil // Only an explicit subsequent Close starts a recheck.
+			}
+		default:
+		}
 	}
-	s.cleanupActiveBrowser(b)
-	return nil
+	if attempt == nil {
+		attempt = &browserCloseAttempt{done: make(chan struct{})}
+		b.close = attempt
+		go s.runClose(id, b, attempt)
+	}
+	s.mu.Unlock()
+	select {
+	case <-attempt.done:
+		return attempt.err
+	case <-ctx.Done():
+		slog.Error("browser session lifecycle", "event", "close_wait_timeout", "runtime_session_id", id)
+		return ctx.Err()
+	}
+}
+
+func (s *Service) runClose(id string, b *activeBrowser, attempt *browserCloseAttempt) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), browserCloseTimeout)
+	defer cancel()
+	slog.Info("browser session lifecycle", "event", "close_started", "runtime_session_id", id)
+	if b.rootCancel != nil {
+		b.rootCancel()
+	}
+	if b.startDone != nil {
+		select {
+		case <-b.startDone:
+		case <-ctx.Done():
+			attempt.err = ctx.Err()
+		}
+	}
+	if attempt.err == nil {
+		attempt.err = s.closeActiveBrowser(ctx, id, b)
+	}
+	if attempt.err == nil {
+		s.removeActiveBrowser(id)
+		slog.Info("browser session lifecycle", "event", "close_completed", "runtime_session_id", id, "elapsed_ms", time.Since(started).Milliseconds())
+	} else {
+		slog.Error("browser session lifecycle", "event", "close_failed", "runtime_session_id", id, "elapsed_ms", time.Since(started).Milliseconds(), "error_kind", cleanupErrorKind(attempt.err))
+	}
+	close(attempt.done)
+}
+
+func (s *Service) closeActiveBrowser(ctx context.Context, id string, b *activeBrowser) error {
+	var killErr error
+	if b.cmd != nil && b.cmd.Process != nil {
+		slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "chrome_kill", "pid", b.cmd.Process.Pid)
+		killErr = b.cmd.Process.Kill()
+		if b.cmd.SysProcAttr != nil && b.cmd.SysProcAttr.Setpgid {
+			killErr = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		if errors.Is(killErr, os.ErrProcessDone) || errors.Is(killErr, syscall.ESRCH) {
+			killErr = nil
+		}
+	}
+	// Stop all desktop children even if Chrome is stuck in kernel I/O.
+	cleanupErr := s.cleanupActiveBrowser(ctx, id, b)
+	slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "chrome_wait")
+	waitErr := waitChromeProcessExit(ctx, b)
+	return errors.Join(killErr, cleanupErr, waitErr)
+}
+
+func cleanupErrorKind(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "cleanup_failed"
+	}
 }
 
 func (s *Service) Checkpoint(runtimeSessionID string) error {
@@ -360,13 +483,28 @@ func (s *Service) Checkpoint(runtimeSessionID string) error {
 	if !ok {
 		return nil
 	}
+	if b.startDone != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		select {
+		case <-b.startDone:
+		case <-ctx.Done():
+			return fmt.Errorf("%w: initialization did not complete: %v", ErrProfileCheckpointFailed, ctx.Err())
+		}
+	}
+	s.mu.Lock()
+	closing, startErr := b.closing, b.startErr
+	s.mu.Unlock()
+	if startErr != nil {
+		return fmt.Errorf("%w: %w", ErrProfileCheckpointFailed, startErr)
+	}
+	if closing {
+		return s.Close(runtimeSessionID)
+	}
 	if err := s.closeBrowserGracefully(b, 15*time.Second); err != nil {
 		return fmt.Errorf("%w: %v", ErrProfileCheckpointFailed, err)
 	}
-	if removed, ok := s.removeActiveBrowser(runtimeSessionID); ok {
-		s.cleanupActiveBrowser(removed)
-	}
-	return nil
+	return s.Close(runtimeSessionID)
 }
 
 func (s *Service) removeActiveBrowser(runtimeSessionID string) (*activeBrowser, bool) {
@@ -377,6 +515,9 @@ func (s *Service) removeActiveBrowser(runtimeSessionID string) (*activeBrowser, 
 		return nil, false
 	}
 	delete(s.browsers, runtimeSessionID)
+	if s.state != nil {
+		s.state.DeleteSession(runtimeSessionID)
+	}
 	delete(s.pointers, runtimeSessionID)
 	delete(s.imageRequests, runtimeSessionID)
 	for ch := range s.pointerSubscribers[runtimeSessionID] {
@@ -386,22 +527,26 @@ func (s *Service) removeActiveBrowser(runtimeSessionID string) (*activeBrowser, 
 	return b, true
 }
 
-func (s *Service) cleanupActiveBrowser(b *activeBrowser) {
-	if b.live != nil {
-		_ = b.live.Stop(context.Background())
-	}
-	if b.pageCancel != nil {
-		b.pageCancel()
+func (s *Service) cleanupActiveBrowser(ctx context.Context, id string, b *activeBrowser) error {
+	// Cancel the root without synchronously waiting for a remote CDP peer.
+	// Root cancellation also cancels the page and allocator child contexts.
+	slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "context_cancel")
+	if b.rootCancel != nil {
+		b.rootCancel()
 	}
 	if b.allocCancel != nil {
 		b.allocCancel()
 	}
-	if b.rootCancel != nil {
-		b.rootCancel()
+	var liveErr, proxyErr error
+	if b.live != nil {
+		slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "desktop_stop")
+		liveErr = b.live.Stop(ctx)
 	}
 	if b.proxyAdapter != nil {
-		_ = b.proxyAdapter.Close()
+		slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "proxy_stop")
+		proxyErr = b.proxyAdapter.Close()
 	}
+	return errors.Join(liveErr, proxyErr)
 }
 
 func (s *Service) closeBrowserGracefully(b *activeBrowser, timeout time.Duration) error {
@@ -413,39 +558,69 @@ func (s *Service) closeBrowserGracefully(b *activeBrowser, timeout time.Duration
 	conn, _, _, err := ws.Dial(ctx, b.wsURL)
 	if err != nil {
 		if b.cmd != nil && b.cmd.Process != nil {
-			return waitChromeProcessExit(ctx, b.cmd)
+			return waitChromeProcessExit(ctx, b)
 		}
 		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
 	}
 	if err := wsutil.WriteClientText(conn, []byte(`{"id":1,"method":"Browser.close"}`)); err != nil {
 		_ = conn.Close()
 		return err
 	}
 	_ = conn.Close()
-	return waitChromeProcessExit(ctx, b.cmd)
+	return waitChromeProcessExit(ctx, b)
 }
 
-func waitChromeProcessExit(ctx context.Context, cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				return nil
+func (b *activeBrowser) observeProcessExit() {
+	b.waitOnce.Do(func() {
+		b.processDone = make(chan struct{})
+		go func() {
+			if b.cmd != nil && b.cmd.Process != nil {
+				b.processErr = b.cmd.Wait()
 			}
-			return err
-		}
+			close(b.processDone)
+		}()
+	})
+}
+
+func waitChromeProcessExit(ctx context.Context, b *activeBrowser) error {
+	if b == nil {
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	b.observeProcessExit()
+	// Prefer an already-observed exit even if the cleanup budget just expired.
+	select {
+	case <-b.processDone:
+	default:
+		select {
+		case <-b.processDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if b.cmd != nil && b.cmd.Process != nil && b.cmd.SysProcAttr != nil && b.cmd.SysProcAttr.Setpgid {
+		for {
+			err := syscall.Kill(-b.cmd.Process.Pid, 0)
+			if errors.Is(err, syscall.ESRCH) {
+				break
+			}
+			if err != nil && !errors.Is(err, syscall.EPERM) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	var exitErr *exec.ExitError
+	if errors.As(b.processErr, &exitErr) {
+		return nil
+	}
+	return b.processErr
 }
 
 func (s *Service) LiveProxyTarget(runtimeSessionID string) (string, error) {
@@ -2128,28 +2303,96 @@ func (s *Service) newBrowserContext(runtimeSessionID string, timeoutMs int) (con
 }
 
 func (s *Service) ensureBrowser(runtimeSessionID string) (*activeBrowser, error) {
-	s.mu.Lock()
-	b, ok := s.browsers[runtimeSessionID]
-	s.mu.Unlock()
-	if ok && b != nil && b.wsURL != "" && b.cmd != nil && b.cmd.Process != nil && b.pageCtx != nil {
-		return b, nil
+	return s.ensureBrowserContext(context.Background(), runtimeSessionID)
+}
+func (s *Service) ensureBrowserContext(ctx context.Context, runtimeSessionID string) (*activeBrowser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	s.mu.Lock()
+	b := s.browsers[runtimeSessionID]
+	if b != nil && b.closing {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: browser cleanup is in progress or failed; retry deletion before creating a new session", ErrSessionClosing)
+	}
+	owner := b == nil
+	if owner {
+		if s.maxBrowsers > 0 && len(s.browsers) >= s.maxBrowsers {
+			s.mu.Unlock()
+			return nil, ErrBrowserCapacity
+		}
+		rootCtx, rootCancel := context.WithCancel(context.Background())
+		b = &activeBrowser{rootCtx: rootCtx, rootCancel: rootCancel, startDone: make(chan struct{})}
+		s.browsers[runtimeSessionID] = b
+	}
+	s.mu.Unlock()
+	if owner {
+		// Link request cancellation only during startup. A successful response
+		// transfers lifetime to the explicit session lease.
+		stop := context.AfterFunc(ctx, b.rootCancel)
+		err := s.startBrowser(runtimeSessionID, b)
+		stop()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		s.mu.Lock()
+		b.startErr = err
+		if err != nil {
+			b.closing = true
+		}
+		close(b.startDone)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, errors.Join(err, s.Close(runtimeSessionID))
+		}
+	} else if b.startDone != nil {
+		select {
+		case <-b.startDone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b.closing {
+		return nil, errors.Join(ErrSessionClosing, b.startErr)
+	}
+	return b, b.startErr
+}
 
+func (s *Service) startBrowser(runtimeSessionID string, ab *activeBrowser) error {
+	if s.startupSlots != nil {
+		slog.Info("browser session lifecycle", "event", "startup_queued", "runtime_session_id", runtimeSessionID)
+		select {
+		case s.startupSlots <- struct{}{}:
+			defer func() { <-s.startupSlots }()
+		case <-ab.rootCtx.Done():
+			return ab.rootCtx.Err()
+		}
+		slog.Info("browser session lifecycle", "event", "startup_admitted", "runtime_session_id", runtimeSessionID)
+	}
 	info, err := s.sessions.Get(runtimeSessionID)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if info.Saving {
+		return ErrSessionClosing
+	}
+
+	if err := ab.rootCtx.Err(); err != nil {
+		return err
 	}
 	fp := info.Fingerprint
 	proxy, err := ParseProxyServer(info.ProxyServer)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	chromeBin := strings.TrimSpace(os.Getenv("CHROME_BIN"))
 	if chromeBin == "" {
 		chromeBin = "/usr/bin/chromium-browser"
 	}
 	if _, err := os.Stat(chromeBin); err != nil {
-		return nil, ErrPlaywrightUnavailable
+		return ErrPlaywrightUnavailable
 	}
 
 	liveEnabled := liveModeEnabled()
@@ -2159,14 +2402,15 @@ func (s *Service) ensureBrowser(runtimeSessionID string) (*activeBrowser, error)
 		var err error
 		screenWidth, screenHeight, err := liveRuntimeDimensionsFromFingerprint(fp)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		liveRuntime, err = NewLiveRuntime(sessionRootFromProfileDir(info.ProfileDir), screenWidth, screenHeight)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err := liveRuntime.Start(context.Background()); err != nil {
-			return nil, err
+		ab.live = liveRuntime
+		if err := liveRuntime.Start(ab.rootCtx); err != nil {
+			return err
 		}
 		chromeEnv = liveRuntime.ChromeEnv()
 	}
@@ -2175,10 +2419,7 @@ func (s *Service) ensureBrowser(runtimeSessionID string) (*activeBrowser, error)
 	proxyOverride := ""
 	useProxyHop, err := s.proxyHopMode(proxy)
 	if err != nil {
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		return nil, err
+		return err
 	}
 	if useProxyHop {
 		proxyAdapter = newLocalProxyAdapter(localProxyAdapterOptions{
@@ -2187,16 +2428,14 @@ func (s *Service) ensureBrowser(runtimeSessionID string) (*activeBrowser, error)
 			WorkerURL:        s.proxyHop.WorkerURL,
 			WorkerToken:      s.proxyHop.WorkerToken,
 		})
-		if err := proxyAdapter.Start(context.Background()); err != nil {
-			if liveRuntime != nil {
-				_ = liveRuntime.Stop(context.Background())
-			}
-			return nil, fmt.Errorf("%w: proxy hop adapter start failed: %v", ErrProxyHopFailed, err)
+		ab.proxyAdapter = proxyAdapter
+		if err := proxyAdapter.Start(ab.rootCtx); err != nil {
+			return fmt.Errorf("%w: proxy hop adapter start failed: %v", ErrProxyHopFailed, err)
 		}
 		proxyOverride = proxyAdapter.ChromeProxyServer()
 	}
 
-	cmd := exec.Command(chromeBin, buildChromeArgs(BrowserOptions{
+	cmd := exec.CommandContext(ab.rootCtx, chromeBin, buildChromeArgs(BrowserOptions{
 		ProfileTransfer:     info.ProfileTransfer,
 		UserDataDir:         info.ProfileDir,
 		Headless:            !liveEnabled,
@@ -2205,99 +2444,62 @@ func (s *Service) ensureBrowser(runtimeSessionID string) (*activeBrowser, error)
 		Proxy:               proxy,
 		ProxyOverrideServer: proxyOverride,
 	})...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.Env = append(cmd.Environ(), chromeEnv...)
 	if err := cmd.Start(); err != nil {
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		if proxyAdapter != nil {
-			_ = proxyAdapter.Close()
-		}
-		return nil, err
+		return err
 	}
 
-	wsURL, err := waitForDevToolsWS(info.ProfileDir, 5*time.Second)
+	ab.cmd = cmd
+	ab.observeProcessExit()
+	slog.Info("browser session lifecycle", "event", "browser_started", "runtime_session_id", runtimeSessionID, "pid", cmd.Process.Pid)
+
+	wsURL, err := waitForDevToolsWS(ab.rootCtx, info.ProfileDir, 5*time.Second)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		if proxyAdapter != nil {
-			_ = proxyAdapter.Close()
-		}
-		return nil, err
+		return err
 	}
 
-	rootCtx, rootCancel := context.WithCancel(context.Background())
+	rootCtx := ab.rootCtx
 	allocCtx, allocCancel := chromedp.NewRemoteAllocator(rootCtx, wsURL)
 	pageCtx, pageCancel := chromedp.NewContext(allocCtx, chromedp.WithErrorf(chromedpErrorLogger(func(format string, args ...any) {
 		log.Printf("ERROR: "+format, args...)
 	})))
+	ab.wsURL = wsURL
+	ab.allocCtx, ab.allocCancel = allocCtx, allocCancel
+	ab.pageCtx, ab.pageCancel = pageCtx, pageCancel
 	if err := chromedp.Run(pageCtx); err != nil {
-		pageCancel()
-		allocCancel()
-		rootCancel()
-		_ = cmd.Process.Kill()
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		if proxyAdapter != nil {
-			_ = proxyAdapter.Close()
-		}
-		return nil, err
+		return err
 	}
 	if err := applyRuntimeOptions(pageCtx, fp, proxy); err != nil {
-		pageCancel()
-		allocCancel()
-		rootCancel()
-		_ = cmd.Process.Kill()
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		if proxyAdapter != nil {
-			_ = proxyAdapter.Close()
-		}
-		return nil, err
+		return err
 	}
 	if err := s.installImageRequestObserver(runtimeSessionID, pageCtx); err != nil {
-		pageCancel()
-		allocCancel()
-		rootCancel()
-		_ = cmd.Process.Kill()
-		if liveRuntime != nil {
-			_ = liveRuntime.Stop(context.Background())
-		}
-		if proxyAdapter != nil {
-			_ = proxyAdapter.Close()
-		}
-		return nil, err
+		return err
 	}
 
-	s.mu.Lock()
-	ab := &activeBrowser{
-		cmd:          cmd,
-		live:         liveRuntime,
-		wsURL:        wsURL,
-		rootCtx:      rootCtx,
-		rootCancel:   rootCancel,
-		allocCtx:     allocCtx,
-		allocCancel:  allocCancel,
-		pageCtx:      pageCtx,
-		pageCancel:   pageCancel,
-		proxyAdapter: proxyAdapter,
-	}
-	s.browsers[runtimeSessionID] = ab
-	s.mu.Unlock()
 	initialViewport := viewportRect{Width: float64(fp.ViewportWidth), Height: float64(fp.ViewportHeight)}
 	_ = chromedp.Run(pageCtx, chromedp.Evaluate(runtimeViewportRectScript(initialViewport.Width, initialViewport.Height), &initialViewport))
+	if err := ab.rootCtx.Err(); err != nil {
+		return err
+	}
 	s.initializePointerCenterViewport(runtimeSessionID, initialViewport)
-	return ab, nil
+	return nil
 }
 
-func waitForDevToolsWS(profileDir string, timeout time.Duration) (string, error) {
+func waitForDevToolsWS(ctx context.Context, profileDir string, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	devtoolsFile := filepath.Join(profileDir, "DevToolsActivePort")
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		raw, err := os.ReadFile(devtoolsFile)
 		if err == nil {
 			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")

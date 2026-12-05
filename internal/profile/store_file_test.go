@@ -17,7 +17,7 @@ func TestFileStorePutGetRoundTrip(t *testing.T) {
 	path := "/browser-sessions/dev/douyin/local/profile.tgz"
 	body := []byte("profile archive")
 
-	version, err := store.Put(context.Background(), path, body)
+	version, err := store.Put(context.Background(), path, body, "new")
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestFileStoreRejectsFileURI(t *testing.T) {
 		t.Fatalf("new file store: %v", err)
 	}
 	path := "file:///browser-sessions/dev/xhs/local/profile.tgz"
-	if _, err := store.Put(context.Background(), path, []byte("x")); err == nil {
+	if _, err := store.Put(context.Background(), path, []byte("x"), "new"); err == nil {
 		t.Fatalf("expected file uri to fail")
 	}
 }
@@ -61,7 +61,7 @@ func TestFileStoreRejectsPathTraversal(t *testing.T) {
 		"/../outside/profile.tgz",
 		"/browser-sessions/dev/../outside/profile.tgz",
 	} {
-		if _, err := store.Put(context.Background(), path, []byte("x")); err == nil {
+		if _, err := store.Put(context.Background(), path, []byte("x"), "new"); err == nil {
 			t.Fatalf("expected traversal path to fail: %s", path)
 		}
 	}
@@ -77,16 +77,16 @@ func TestFileStoreRejectsSchemeURI(t *testing.T) {
 	}
 }
 
-func TestFileStoreOverwritesWithoutIfMatchVersion(t *testing.T) {
+func TestFileStoreUpdatesWithMatchingVersion(t *testing.T) {
 	store, err := NewFileStore(FileStoreConfig{Root: t.TempDir()})
 	if err != nil {
 		t.Fatalf("new file store: %v", err)
 	}
 	path := "/browser-sessions/dev/douyin/local/profile.tgz"
-	if _, err := store.Put(context.Background(), path, []byte("v1")); err != nil {
+	if _, err := store.Put(context.Background(), path, []byte("v1"), "new"); err != nil {
 		t.Fatalf("put initial: %v", err)
 	}
-	if _, err := store.Put(context.Background(), path, []byte("v2")); err != nil {
+	if _, err := store.Put(context.Background(), path, []byte("v2"), fileStoreVersion([]byte("v1"))); err != nil {
 		t.Fatalf("put overwrite: %v", err)
 	}
 	got, _, found, err := store.Get(context.Background(), path)
@@ -105,7 +105,7 @@ func TestFileStorePersistsOnDisk(t *testing.T) {
 		t.Fatalf("new file store: %v", err)
 	}
 	path := "/browser-sessions/dev/douyin/local/profile.tgz"
-	if _, err := store.Put(context.Background(), path, []byte("x")); err != nil {
+	if _, err := store.Put(context.Background(), path, []byte("x"), "new"); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "browser-sessions", "dev", "douyin", "local", "profile.tgz")); err != nil {

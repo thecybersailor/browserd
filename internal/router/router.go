@@ -135,7 +135,7 @@ func New(cfg config.Config) http.Handler {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/profiles/export":
 			handler.TransferProfile(w, r, false)
 			return
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/profiles/import":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/profiles/import-candidate":
 			handler.TransferProfile(w, r, true)
 			return
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/profiles/cookies":
@@ -168,8 +168,8 @@ func New(cfg config.Config) http.Handler {
 			}
 			handler.CompleteHandoff(w, r, id, handoffID)
 			return
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/sessions/") && strings.HasSuffix(r.URL.Path, "/commit"):
-			id, ok := controller.ExtractRuntimeSessionID(strings.TrimSuffix(r.URL.Path, "/commit"))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/sessions/") && strings.HasSuffix(r.URL.Path, "/profile-candidate"):
+			id, ok := controller.ExtractRuntimeSessionID(strings.TrimSuffix(r.URL.Path, "/profile-candidate"))
 			if !ok {
 				types.WriteErr(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid runtimeSessionId")
 				return

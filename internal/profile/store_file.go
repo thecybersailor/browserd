@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 type FileStoreConfig struct {
@@ -49,7 +52,7 @@ func (s *FileStore) Get(_ context.Context, uri string) ([]byte, string, bool, er
 	return body, fileStoreVersion(body), true, nil
 }
 
-func (s *FileStore) Put(_ context.Context, uri string, data []byte) (string, error) {
+func (s *FileStore) Put(ctx context.Context, uri string, data []byte, expectedVersion string) (string, error) {
 	target, err := s.resolve(uri)
 	if err != nil {
 		return "", err
@@ -57,6 +60,35 @@ func (s *FileStore) Put(_ context.Context, uri string, data []byte) (string, err
 
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return "", err
+	}
+	// The lock is shared by separate store objects and processes. Keep the lock
+	// inode stable; unlinking it permits two independent locks for the same key.
+	lock, err := os.OpenFile(target+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return "", err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	_, current, exists, err := s.Get(ctx, uri)
+	if err != nil {
+		return "", err
+	}
+	if expectedVersion == "" || (expectedVersion == "new" && exists) || (expectedVersion != "new" && (!exists || current != expectedVersion)) {
+		return "", ErrVersionConflict
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".profile-*.tmp")
 	if err != nil {

@@ -36,9 +36,9 @@ func writeTaskErr(w http.ResponseWriter, err error) {
 			status = 409
 		case "TASK_NOT_FOUND":
 			status = 404
-		case "TASK_INSTANCE_LOST":
+		case "TASK_INSTANCE_LOST", "TASK_RESULT_EXPIRED":
 			status = 410
-		case "TASK_CAPACITY_EXCEEDED":
+		case "TASK_CAPACITY_EXCEEDED", "TASK_HISTORY_CAPACITY_EXCEEDED":
 			status = 503
 		}
 		types.WriteErr(w, status, e.Code, e.Message)
@@ -58,11 +58,11 @@ func (h *SessionController) submitTask(w http.ResponseWriter, id, operation stri
 	}
 	out, err := h.tasks.Submit(tasks.Input{SessionID: id, Operation: operation, Control: control, Payload: raw, Run: func(ctx context.Context) (any, error) { out, err := run(ctx); return out, taskRuntimeError(err) },
 		Acquire: func() (func(), error) {
-			release, ok := h.operations.tryAcquire(id)
+			release, ok := h.operations.tryAcquire(id, operation)
 			if !ok {
 				return nil, sdk.Error{Code: "SESSION_BUSY", Message: "another browser operation is executing; this request did not execute"}
 			}
-			if err := h.manager.Touch(id); err != nil {
+			if err := h.manager.Touch(id, operation); err != nil {
 				release()
 				return nil, err
 			}
@@ -72,16 +72,28 @@ func (h *SessionController) submitTask(w http.ResponseWriter, id, operation stri
 			}
 			return release, nil
 		}, Stop: func() error {
-			if err := h.browser.Close(id); err != nil {
+			h.operations.mu.Lock()
+			if op := h.operations.busy[id]; op != nil {
+				op.name = "delete_session"
+			}
+			h.operations.mu.Unlock()
+			if err := h.closeSessionBrowser(id); err != nil {
+				h.operations.quarantine(id)
 				return err
 			}
 			h.revokeRuntimeSession(id)
 			if err := h.manager.Delete(id); err != nil && !errors.Is(err, session.ErrSessionNotFound) {
+				h.operations.quarantine(id)
 				return err
 			}
 			return nil
 		}})
 	if err != nil {
+		var taskError sdk.Error
+		if errors.As(err, &taskError) && taskError.Code == "SESSION_BUSY" {
+			taskError.Message = h.busyMessage(id)
+			err = taskError
+		}
 		writeTaskErr(w, err)
 		return
 	}

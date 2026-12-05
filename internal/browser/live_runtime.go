@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -36,16 +37,19 @@ type LiveCommand struct {
 }
 
 type LiveRuntime struct {
-	Plan      LiveRuntimePlan
-	processes []*liveProcess
-	mu        sync.Mutex
+	runtimeSessionID string
+	Plan             LiveRuntimePlan
+	processes        []*liveProcess
+	mu               sync.Mutex
+	stopMu           sync.Mutex
 }
 
 type liveProcess struct {
 	name   string
 	cmd    *exec.Cmd
 	output *tailBuffer
-	done   chan error
+	done   chan struct{}
+	err    error
 }
 
 type tailBuffer struct {
@@ -83,7 +87,7 @@ func NewLiveRuntime(sessionRoot string, screenWidth int, screenHeight int) (*Liv
 	if err != nil {
 		return nil, err
 	}
-	return &LiveRuntime{Plan: plan}, nil
+	return &LiveRuntime{Plan: plan, runtimeSessionID: filepath.Base(sessionRoot)}, nil
 }
 
 func (p LiveRuntimePlan) Commands() []LiveCommand {
@@ -152,30 +156,89 @@ func validateX11SocketDir(path string) error {
 	return nil
 }
 
-func (r *LiveRuntime) Stop(_ context.Context) error {
+func (r *LiveRuntime) Stop(parent context.Context) error {
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
+	ctx, cancel := context.WithTimeout(parent, browserCloseTimeout)
+	defer cancel()
+
 	r.mu.Lock()
 	processes := append([]*liveProcess(nil), r.processes...)
-	r.processes = nil
 	r.mu.Unlock()
-
+	var errs []error
+	var pending []*liveProcess
 	for i := len(processes) - 1; i >= 0; i-- {
 		proc := processes[i]
-		if proc == nil {
+		if proc == nil || proc.cmd == nil || proc.cmd.Process == nil {
 			continue
 		}
-		cmd := proc.cmd
-		if cmd == nil || cmd.Process == nil {
-			continue
+		pid := proc.cmd.Process.Pid
+		signal := func(sig syscall.Signal) error {
+			err := syscall.Kill(-pid, sig)
+			if errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("signal %s to group %d: %w", sig, pid, err)
+			}
+			return nil
 		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		select {
-		case <-proc.done:
-		case <-time.After(2 * time.Second):
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-proc.done
+		termErr := signal(syscall.SIGTERM)
+		grace, stopGrace := context.WithTimeout(ctx, 2*time.Second)
+		waitErr := waitLiveProcessGroup(grace, proc)
+		stopGrace()
+		var killErr error
+		if waitErr != nil {
+			// A reaped leader does not imply that its descendants have exited.
+			// Always escalate the whole group, even after our budget expired.
+			killErr = signal(syscall.SIGKILL)
+			waitErr = waitLiveProcessGroup(ctx, proc)
+		}
+		if err := errors.Join(termErr, killErr, waitErr); err != nil {
+			pending = append(pending, proc)
+			errs = append(errs, fmt.Errorf("stop %s: %w", proc.name, err))
+			slog.Error("browser session lifecycle", "event", "desktop_process_stop_failed", "runtime_session_id", r.runtimeSessionID, "process", proc.name, "pid", pid, "error_kind", cleanupErrorKind(err))
+		} else {
+			slog.Info("browser session lifecycle", "event", "desktop_process_stopped", "runtime_session_id", r.runtimeSessionID, "process", proc.name, "pid", pid)
 		}
 	}
-	return nil
+	r.mu.Lock()
+	r.processes = pending
+	r.mu.Unlock()
+	return errors.Join(errs...)
+}
+
+// Success requires both our single Wait owner and the absence of the process
+// group. PID 1 reaps orphaned descendants; a live or unreaped member keeps the
+// group present and therefore cannot be mistaken for completed cleanup.
+func waitLiveProcessGroup(ctx context.Context, proc *liveProcess) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-proc.done:
+			var exitErr *exec.ExitError
+			// ErrWaitDelay confirms the leader exited but inherited output pipes
+			// did not drain. Require group disappearance below before accepting it.
+			if proc.err != nil && !errors.As(proc.err, &exitErr) && !errors.Is(proc.err, exec.ErrWaitDelay) {
+				return proc.err
+			}
+			if err := syscall.Kill(-proc.cmd.Process.Pid, 0); errors.Is(err, syscall.ESRCH) {
+				return nil
+			} else if err != nil && !errors.Is(err, syscall.EPERM) {
+				return fmt.Errorf("check group %d exit: %w", proc.cmd.Process.Pid, err)
+			}
+			// EPERM also means the group still exists. In particular, Darwin
+			// can report it briefly while orphaned children are being reaped.
+			// Keep waiting for ESRCH; never treat lack of permission as exit.
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (r *LiveRuntime) ProxyTarget() string {
@@ -203,20 +266,22 @@ func (r *LiveRuntime) startProcess(ctx context.Context, spec LiveCommand) (*live
 	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	cmd.Env = append(cmd.Environ(), spec.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
 	output := &tailBuffer{limit: 32 * 1024}
 	cmd.Stdout = output
 	cmd.Stderr = output
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", spec.Name, err)
 	}
+	slog.Info("browser session lifecycle", "event", "desktop_process_started", "runtime_session_id", r.runtimeSessionID, "process", spec.Name, "pid", cmd.Process.Pid)
 	proc := &liveProcess{
 		name:   spec.Name,
 		cmd:    cmd,
 		output: output,
-		done:   make(chan error, 1),
+		done:   make(chan struct{}),
 	}
 	go func() {
-		proc.done <- cmd.Wait()
+		proc.err = cmd.Wait()
 		close(proc.done)
 	}()
 	return proc, nil
@@ -261,8 +326,8 @@ func (r *LiveRuntime) processesHealthy() error {
 			continue
 		}
 		select {
-		case err := <-proc.done:
-			return fmt.Errorf("%w: %s exited: %v%s", ErrLiveRuntimeUnhealthy, proc.name, err, proc.diagnostics())
+		case <-proc.done:
+			return fmt.Errorf("%w: %s exited: %v%s", ErrLiveRuntimeUnhealthy, proc.name, proc.err, proc.diagnostics())
 		default:
 		}
 	}

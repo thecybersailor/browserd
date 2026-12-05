@@ -59,9 +59,18 @@ func TestProfileTransferNativeRoundTrip(t *testing.T) {
 		}
 	}
 	fp = bundle.Fingerprint.Config
-	in := ProfileTransferInput{ProfilePath: "/test/profile.tgz", Fingerprint: fp, FingerprintSeed: fp.Seed, Bundle: &bundle, CookieRevision: 2}
-	if _, err := svc.TransferProfile(context.Background(), in, true); err != nil {
+	in := ProfileTransferInput{ProfilePath: "/test/profile.tgz", CandidatePrefix: "/test/versions/1234567890abcdef", Fingerprint: fp, FingerprintSeed: fp.Seed, Bundle: &bundle, CookieRevision: 2}
+	svc.cookieRevisions = map[string]int64{in.ProfilePath: 1}
+	saved, err := svc.TransferProfile(context.Background(), in, true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if svc.cookieRevisions[in.ProfilePath] != 1 {
+		t.Fatal("unpublished import changed source cookie revision")
+	}
+	in.ProfilePath = saved.(map[string]any)["profilePath"].(string)
+	if svc.cookieRevisions[in.ProfilePath] != 2 {
+		t.Fatal("candidate lost imported cookie revision")
 	}
 	in.Bundle = nil
 	in.Origins = []string{"https://example.com"}

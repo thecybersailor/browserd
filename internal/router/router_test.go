@@ -112,3 +112,14 @@ func TestRouterRoutesPointerEventsBeforeGenericLiveView(t *testing.T) {
 		t.Fatalf("pointer-events route must be checked before generic live-view route")
 	}
 }
+
+func TestLegacyProfileWriteRoutesCannotBypassPublication(t *testing.T) {
+	handler := New(config.Config{})
+	for _, endpoint := range []string{"/v1/sessions/session/commit", "/v1/profiles/import"} {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{}`)))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("legacy write route %s: %d %s", endpoint, rr.Code, rr.Body.String())
+		}
+	}
+}

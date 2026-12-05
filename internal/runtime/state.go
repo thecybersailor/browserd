@@ -62,11 +62,14 @@ func (s *State) ReplaceSnapshot(runtimeSessionID string, snap SnapshotState) {
 	defer s.mu.Unlock()
 
 	entry := s.snapshots[runtimeSessionID]
-	stale := entry.stale
-	if stale == nil {
-		stale = map[string]struct{}{}
+	stale := make(map[string]struct{})
+	if entry.current.SnapshotID == "" {
+		stale = entry.stale
 	}
 	for ref := range entry.current.Refs {
+		if len(stale) >= 4096 {
+			break
+		}
 		stale[ref] = struct{}{}
 	}
 	entry.current = snap
@@ -79,14 +82,14 @@ func (s *State) ClearSnapshot(runtimeSessionID string) {
 	defer s.mu.Unlock()
 
 	entry, ok := s.snapshots[runtimeSessionID]
-	if !ok {
+	if !ok || entry.current.SnapshotID == "" {
 		return
 	}
-	stale := entry.stale
-	if stale == nil {
-		stale = map[string]struct{}{}
-	}
+	stale := make(map[string]struct{})
 	for ref := range entry.current.Refs {
+		if len(stale) >= 4096 {
+			break
+		}
 		stale[ref] = struct{}{}
 	}
 	entry.current = SnapshotState{}
@@ -126,3 +129,5 @@ func (s *State) GetRef(runtimeSessionID string, ref string) (RefState, error) {
 	}
 	return RefState{}, ErrInvalidRef
 }
+
+func (s *State) DeleteSession(id string) { s.mu.Lock(); defer s.mu.Unlock(); delete(s.snapshots, id) }

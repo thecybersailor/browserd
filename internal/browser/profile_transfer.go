@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"browserd/internal/fingerprint"
+	"browserd/internal/profile"
 	"browserd/internal/session"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
@@ -52,6 +54,7 @@ type ProfileBundle struct {
 }
 
 type ProfileTransferInput struct {
+	CandidatePrefix string             `json:"candidatePrefix,omitempty"`
 	ProfilePath     string             `json:"profilePath"`
 	Fingerprint     fingerprint.Config `json:"fingerprint"`
 	FingerprintSeed string             `json:"fingerprintSeed"`
@@ -155,6 +158,9 @@ func (s *Service) TransferProfile(parent context.Context, in ProfileTransferInpu
 	}
 	origins := in.Origins
 	if importing {
+		if err := profile.ValidateCandidatePrefix(in.ProfilePath, in.CandidatePrefix); err != nil {
+			return nil, err
+		}
 		if in.Bundle == nil || in.Bundle.Format != "syngy-browser-profile" || in.Bundle.Version != 1 {
 			return nil, fmt.Errorf("unsupported profile format/version; supply syngy-browser-profile v1")
 		}
@@ -176,8 +182,12 @@ func (s *Service) TransferProfile(parent context.Context, in ProfileTransferInpu
 	// The same lock orders legacy Cookie updates before transfer and advances its revision.
 	s.cookiesMu.Lock()
 	defer s.cookiesMu.Unlock()
-	err := mgr.WithExclusiveProfile(session.CreateInput{ProfilePath: in.ProfilePath, Fingerprint: in.Fingerprint, TTLSeconds: 300, ProxyServer: "http://127.0.0.1:9"}, func(id string) error {
-		defer s.Close(id)
+	err := mgr.WithExclusiveProfile(session.CreateInput{ProfilePath: in.ProfilePath, Fingerprint: in.Fingerprint, TTLSeconds: 300, ProxyServer: "http://127.0.0.1:9"}, func(id string) (callbackErr error) {
+		defer func() {
+			if closeErr := s.Close(id); closeErr != nil {
+				callbackErr = errors.Join(callbackErr, fmt.Errorf("%w: %w", session.ErrCleanupIncomplete, closeErr))
+			}
+		}()
 		info, err := s.sessions.Get(id)
 		if err != nil {
 			return err
@@ -286,17 +296,20 @@ func (s *Service) TransferProfile(parent context.Context, in ProfileTransferInpu
 			}
 		}
 		if importing {
+			if err := s.sessions.BeginSave(id); err != nil {
+				return err
+			}
 			if err := s.Checkpoint(id); err != nil {
 				return err
 			}
-			commit, err := s.sessions.Commit(id, session.CommitInput{})
+			commit, err := s.sessions.Commit(id, session.CommitInput{Context: parent, CandidatePrefix: in.CandidatePrefix})
 			if err != nil {
 				return err
 			}
 			if in.CookieRevision > 0 {
-				s.rememberCookieRevisionLocked(CookieConfig{ProfilePath: in.ProfilePath, Revision: in.CookieRevision})
+				s.rememberCookieRevisionLocked(CookieConfig{ProfilePath: commit.ProfilePath, Revision: in.CookieRevision})
 			}
-			result = map[string]any{"newProfileVersion": commit.NewVersion, "origins": len(origins), "cookies": len(bundle.Cookies)}
+			result = map[string]any{"bytes": commit.Bytes, "durationMs": commit.DurationMs, "profilePath": commit.ProfilePath, "newProfileVersion": commit.NewVersion, "origins": len(origins), "cookies": len(bundle.Cookies)}
 		} else {
 			result = bundle
 		}

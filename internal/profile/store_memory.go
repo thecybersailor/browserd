@@ -31,6 +31,10 @@ func (s *MemoryStore) Seed(path string, data []byte, version string) {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	s.objects[path] = memoryObject{data: cp, version: version}
+	var n int
+	if _, err := fmt.Sscanf(version, "v%d", &n); err == nil && n >= s.seq {
+		s.seq = n + 1
+	}
 }
 
 func (s *MemoryStore) LastPutPath() string {
@@ -51,10 +55,14 @@ func (s *MemoryStore) Get(_ context.Context, path string) ([]byte, string, bool,
 	return cp, obj.version, true, nil
 }
 
-func (s *MemoryStore) Put(_ context.Context, path string, data []byte) (string, error) {
+func (s *MemoryStore) Put(_ context.Context, path string, data []byte, expectedVersion string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	current, exists := s.objects[path]
+	if expectedVersion == "" || (expectedVersion == "new" && exists) || (expectedVersion != "new" && (!exists || current.version != expectedVersion)) {
+		return "", ErrVersionConflict
+	}
 	newVersion := fmt.Sprintf("v%d", s.seq)
 	s.seq++
 	cp := make([]byte, len(data))
