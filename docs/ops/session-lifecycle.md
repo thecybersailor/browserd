@@ -36,6 +36,7 @@ Lifecycle records use `msg="browser session lifecycle"` and `runtime_session_id`
 | `operation_rejected_busy`, `reap_skipped_busy` | The owning operation and `busy_since` |
 | `expiry_claimed` | Actual TTL, last activity, expiry and scan time |
 | `browser_started`, `desktop_process_started` | Session-to-process PID mapping |
+| `devtools_ready`, `devtools_wait_failed` | Chrome startup elapsed time and 20-second budget; failure distinguishes cancellation, deadline and early process exit |
 | `close_started`, `close_stage` | `chrome_kill`, `context_cancel`, `desktop_stop`, `proxy_stop`, `chrome_wait` |
 | `desktop_process_stopped`, `close_completed`, `deleted` | Confirmed completion milestones |
 | `desktop_process_stop_timeout`, `desktop_process_stop_failed`, `close_wait_timeout`, `close_failed`, `expiry_close_failed` | Where cleanup failed; failed expiry cleanup is quarantined |
@@ -70,3 +71,13 @@ The review regressions cover an inherited output pipe timing out after its leade
 - Active execution capacity is 4096 and is independent of completed results. Retained results are bounded by 4096 entries and 64 MiB; evicted results return `410 TASK_RESULT_EXPIRED`, while retrying the same request still returns the original task ID. Deduplication metadata has a separate 65536-entry, 24-hour limit; when full, new requests fail explicitly with `TASK_HISTORY_CAPACITY_EXCEEDED`. Expired identities follow the existing 24-hour retention contract; callers must not reuse request IDs for new actions.
 
 The Portal companion change reuses the authorized remote-browser session DELETE endpoint: explicit close waits for release; failed release keeps the page open for retry. Native page exit sends a keepalive request, and pending initialization is aborted. A keepalive request is best effort and does not replace the server idle lease. Saving already closes the runtime, so page exit does not issue a second discard during or after save.
+
+## Chrome startup readiness
+
+Chrome gets a bounded 20 seconds to publish its DevTools endpoint after launch, matching chromedp's default startup budget. Request cancellation or explicit close interrupts the wait; an observed process exit fails immediately with its exit cause. Failed initialization follows the same confirmed process-group cleanup and capacity release path as other startup failures. This does not change session TTL, task deadlines, startup concurrency, or introduce retries.
+
+A racing signal error does not retain capacity once both the process wait and whole-group disappearance have succeeded; failure to confirm either still preserves the failed cleanup state.
+
+The previous five-second limit reproduced both CI failures (`TestClickExecutesAfterPageAndTargetChanges` and `TestBrowserTaskRealChromeBeyondThirtySecondsAndCancellation`) with Google Chrome 158.0.8127.88 on Ubuntu 26.04 under a shared 0.5-CPU container quota. Both original tests failed at about 5.2 seconds. Separate probes with the same flags and quota left Chrome running and observed normal DevTools readiness at 10.7–11.3 seconds. Uncontended probes took about 0.85 seconds; DBus warnings appeared in successful runs too. A further paired test held the quota at 0.5 CPU for the first 12 seconds, then restored 2 CPUs: the unchanged original tests failed with the old implementation, while the fixed implementation observed readiness at 11.1–11.3 seconds and passed both tests. Persistent extreme starvation can still exhaust the startup or subsequent CDP connection budgets and remains an explicit failure. This establishes premature startup termination under CPU contention; the failed hosted runners did not record enough CPU data to attribute their exact contention source.
+
+The regression suite delays a real Chrome launch by six seconds and verifies usable sessions, long-running tasks, cancellation and close. Additional tests cover immediate process exit, an exhausted startup budget, request cancellation, stale endpoint files and complete process-group/capacity reclamation. No warm-up, retry, or test skip is used to make slow startup pass.

@@ -26,13 +26,15 @@ func TestBrowserTaskRealChromeBeyondThirtySecondsAndCancellation(t *testing.T) {
 	if _, err := os.Stat(binary); err != nil {
 		t.Fatal(err)
 	}
+	// Delay startup beyond the former five-second deadline, then validate the
+	// full session/task lifecycle against real Chrome.
 	// Use a real file: Chrome's background helpers may retain stderr after the
 	// browser exits, which otherwise leaves go test's output pipe open.
 	diagnosticsDir := t.TempDir()
 	logPath := filepath.Join(diagnosticsDir, "chrome.log")
 	launcher := filepath.Join(diagnosticsDir, "chrome")
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec "+quote(binary)+" \"$@\" 2>"+quote(logPath)+"\n"), 0700); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nsleep 6\nexec "+quote(binary)+" \"$@\" 2>"+quote(logPath)+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CHROME_BIN", launcher)

@@ -292,6 +292,12 @@ type ServiceOptions struct {
 
 const browserCloseTimeout = 10 * time.Second
 
+// Match chromedp's default WebSocket startup budget. A healthy cold Chrome
+// can need more than five seconds while CPU is shared with other processes.
+const browserDevToolsTimeout = 20 * time.Second
+
+var errChromeExitedBeforeDevTools = errors.New("Chrome exited before DevTools became ready")
+
 type activeBrowser struct {
 	// Startup owns resource fields until startDone closes. Close cancels startup
 	// and waits for that handoff before touching any partially created resources.
@@ -462,6 +468,12 @@ func (s *Service) closeActiveBrowser(ctx context.Context, id string, b *activeBr
 	cleanupErr := s.cleanupActiveBrowser(ctx, id, b)
 	slog.Info("browser session lifecycle", "event", "close_stage", "runtime_session_id", id, "stage", "chrome_wait")
 	waitErr := waitChromeProcessExit(ctx, b)
+	if waitErr == nil {
+		// Request cancellation can kill the same group while Close signals it.
+		// Once Wait and group disappearance are confirmed, a racing signal error
+		// must not quarantine a browser whose resources are already gone.
+		killErr = nil
+	}
 	return errors.Join(killErr, cleanupErr, waitErr)
 }
 
@@ -2453,6 +2465,7 @@ func (s *Service) startBrowser(runtimeSessionID string, ab *activeBrowser) error
 		return err
 	}
 	cmd.Env = append(cmd.Environ(), chromeEnv...)
+	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -2461,10 +2474,15 @@ func (s *Service) startBrowser(runtimeSessionID string, ab *activeBrowser) error
 	ab.observeProcessExit()
 	slog.Info("browser session lifecycle", "event", "browser_started", "runtime_session_id", runtimeSessionID, "pid", cmd.Process.Pid)
 
-	wsURL, err := waitForDevToolsWS(ab.rootCtx, info.ProfileDir, 5*time.Second)
+	wsURL, err := waitForDevToolsWS(ab.rootCtx, info.ProfileDir, browserDevToolsTimeout, ab.processDone)
+	if errors.Is(err, errChromeExitedBeforeDevTools) && ab.processErr != nil {
+		err = fmt.Errorf("%w: %w", err, ab.processErr)
+	}
 	if err != nil {
+		slog.Warn("browser session lifecycle", "event", "devtools_wait_failed", "runtime_session_id", runtimeSessionID, "elapsed_ms", time.Since(startedAt).Milliseconds(), "timeout_ms", browserDevToolsTimeout.Milliseconds(), "error", err)
 		return err
 	}
+	slog.Info("browser session lifecycle", "event", "devtools_ready", "runtime_session_id", runtimeSessionID, "elapsed_ms", time.Since(startedAt).Milliseconds(), "timeout_ms", browserDevToolsTimeout.Milliseconds())
 
 	rootCtx := ab.rootCtx
 	allocCtx, allocCancel := chromedp.NewRemoteAllocator(rootCtx, wsURL)
@@ -2493,12 +2511,20 @@ func (s *Service) startBrowser(runtimeSessionID string, ab *activeBrowser) error
 	return nil
 }
 
-func waitForDevToolsWS(ctx context.Context, profileDir string, timeout time.Duration) (string, error) {
-	deadline := time.Now().Add(timeout)
+func waitForDevToolsWS(ctx context.Context, profileDir string, timeout time.Duration, processDone <-chan struct{}) (string, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	devtoolsFile := filepath.Join(profileDir, "DevToolsActivePort")
-	for time.Now().Before(deadline) {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	for {
+		if err := waitCtx.Err(); err != nil {
+			return "", fmt.Errorf("waiting for Chrome DevTools: %w", err)
+		}
+		select {
+		case <-processDone:
+			return "", errChromeExitedBeforeDevTools
+		default:
 		}
 		raw, err := os.ReadFile(devtoolsFile)
 		if err == nil {
@@ -2511,9 +2537,14 @@ func waitForDevToolsWS(ctx context.Context, profileDir string, timeout time.Dura
 				}
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-waitCtx.Done():
+			return "", fmt.Errorf("waiting for Chrome DevTools: %w", waitCtx.Err())
+		case <-processDone:
+			return "", errChromeExitedBeforeDevTools
+		case <-ticker.C:
+		}
 	}
-	return "", errors.New("devtools websocket not ready")
 }
 
 func jsStringArray(values []string) string {
