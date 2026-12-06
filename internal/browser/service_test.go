@@ -175,7 +175,7 @@ func TestWaitForDevToolsWS_ReturnsWebSocketURLFromActivePortFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := waitForDevToolsWS(context.Background(), dir, 200*time.Millisecond)
+	got, err := waitForDevToolsWS(context.Background(), dir, 200*time.Millisecond, nil)
 	if err != nil {
 		t.Fatalf("expected ready websocket, got %v", err)
 	}
