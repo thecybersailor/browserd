@@ -19,7 +19,7 @@ func defaultBrowserCapacity() int {
 	return browserCapacityForLimits(string(memory), string(pids))
 }
 func browserCapacityForLimits(memory, pids string) int {
-	limit := 8
+	limit := 16
 	for _, budget := range []struct {
 		raw                  string
 		overhead, perBrowser int64

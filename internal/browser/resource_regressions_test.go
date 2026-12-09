@@ -77,7 +77,7 @@ func TestResidentCapacityAccountsForThreads(t *testing.T) {
 	for _, tc := range []struct {
 		memory, pids string
 		want         int
-	}{{"4294967296", "512", 4}, {"4294967296", "1024", 5}, {"2147483648", "512", 2}, {"max", "max", 8}} {
+	}{{"4294967296", "512", 4}, {"4294967296", "1024", 5}, {"2147483648", "512", 2}, {"max", "max", 16}, {"17179869184", "max", 16}, {"max", "1024", 8}} {
 		if got := browserCapacityForLimits(tc.memory, tc.pids); got != tc.want {
 			t.Fatalf("memory=%s pids=%s got=%d want=%d", tc.memory, tc.pids, got, tc.want)
 		}
