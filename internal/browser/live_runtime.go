@@ -1,10 +1,12 @@
 package browser
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -70,10 +72,8 @@ func NewLiveRuntimePlan(sessionRoot string, screenWidth int, screenHeight int) (
 	if err != nil {
 		return LiveRuntimePlan{}, err
 	}
-	displayNumber := (vncPort % 1000) + 100
 	_ = sessionRoot
 	return LiveRuntimePlan{
-		Display:        ":" + strconv.Itoa(displayNumber),
 		VNCPort:        vncPort,
 		WebsockifyPort: websockifyPort,
 		NoVNCWebRoot:   "/usr/share/novnc",
@@ -94,7 +94,7 @@ func (p LiveRuntimePlan) Commands() []LiveCommand {
 	return []LiveCommand{
 		{
 			Name: "Xvfb",
-			Args: []string{p.Display, "-screen", "0", fmt.Sprintf("%dx%dx24", p.ScreenWidth, p.ScreenHeight), "-nolisten", "tcp"},
+			Args: []string{"-displayfd", "3", "-screen", "0", fmt.Sprintf("%dx%dx24", p.ScreenWidth, p.ScreenHeight), "-nolisten", "tcp"},
 		},
 		{
 			Name: "openbox",
@@ -111,25 +111,85 @@ func (p LiveRuntimePlan) Commands() []LiveCommand {
 	}
 }
 
-func (r *LiveRuntime) Start(ctx context.Context) error {
+func (r *LiveRuntime) Start(ctx context.Context) (err error) {
 	if err := validateX11SocketDir(defaultX11SocketDir); err != nil {
 		return err
 	}
-	for _, spec := range r.Plan.Commands() {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, r.Stop(context.Background()))
+		}
+	}()
+
+	// Only Xvfb can atomically choose and claim an unused X display. A free
+	// TCP port (or a preflight check of X lock files) cannot reserve one.
+	displayReader, displayWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("%w: create Xvfb display pipe: %v", ErrLiveRuntimeUnhealthy, err)
+	}
+	defer displayReader.Close()
+	defer displayWriter.Close()
+	proc, err := r.startProcess(ctx, r.Plan.Commands()[0], displayWriter)
+	_ = displayWriter.Close()
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.processes = append(r.processes, proc)
+	r.mu.Unlock()
+	display, err := readXvfbDisplay(ctx, displayReader, proc)
+	if err != nil {
+		return err
+	}
+	r.Plan.Display = display
+	slog.Info("browser session lifecycle", "event", "desktop_display_allocated", "runtime_session_id", r.runtimeSessionID, "display", display)
+
+	// Build the remaining commands only after the actual display is known.
+	for _, spec := range r.Plan.Commands()[1:] {
 		proc, err := r.startProcess(ctx, spec)
 		if err != nil {
-			_ = r.Stop(context.Background())
 			return err
 		}
 		r.mu.Lock()
 		r.processes = append(r.processes, proc)
 		r.mu.Unlock()
 		if err := r.waitForCommandReady(ctx, spec.Name); err != nil {
-			_ = r.Stop(context.Background())
 			return err
 		}
 	}
 	return nil
+}
+
+func readXvfbDisplay(parent context.Context, reader *os.File, proc *liveProcess) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	// Closing the reader also releases the read goroutine on cancellation,
+	// timeout, or process exit without a complete display notification.
+	defer reader.Close()
+	type notification struct {
+		line string
+		err  error
+	}
+	ready := make(chan notification, 1)
+	go func() {
+		line, err := bufio.NewReader(io.LimitReader(reader, 64)).ReadString('\n')
+		ready <- notification{line: line, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w: waiting for Xvfb display: %w%s", ErrLiveRuntimeUnhealthy, ctx.Err(), proc.diagnostics())
+	case <-proc.done:
+		return "", fmt.Errorf("%w: Xvfb exited before reporting its display: %v%s", ErrLiveRuntimeUnhealthy, proc.err, proc.diagnostics())
+	case result := <-ready:
+		if result.err != nil {
+			return "", fmt.Errorf("%w: read Xvfb display: %w%s", ErrLiveRuntimeUnhealthy, result.err, proc.diagnostics())
+		}
+		number, err := strconv.Atoi(strings.TrimSuffix(result.line, "\n"))
+		if err != nil || number < 0 {
+			return "", fmt.Errorf("%w: invalid Xvfb display notification %q", ErrLiveRuntimeUnhealthy, result.line)
+		}
+		return ":" + strconv.Itoa(number), nil
+	}
 }
 
 func validateX11SocketDir(path string) error {
@@ -262,8 +322,9 @@ func (r *LiveRuntime) ChromeEnv() []string {
 	return []string{"DISPLAY=" + r.Plan.Display}
 }
 
-func (r *LiveRuntime) startProcess(ctx context.Context, spec LiveCommand) (*liveProcess, error) {
+func (r *LiveRuntime) startProcess(ctx context.Context, spec LiveCommand, extraFiles ...*os.File) (*liveProcess, error) {
 	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
+	cmd.ExtraFiles = extraFiles
 	cmd.Env = append(cmd.Environ(), spec.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
@@ -289,7 +350,7 @@ func (r *LiveRuntime) startProcess(ctx context.Context, spec LiveCommand) (*live
 
 func (r *LiveRuntime) waitForCommandReady(ctx context.Context, name string) error {
 	switch name {
-	case "Xvfb", "openbox":
+	case "openbox":
 		return r.waitForProcessStable(ctx, name, 100*time.Millisecond)
 	case "x11vnc":
 		if err := waitForTCPReady(ctx, r.Plan.VNCPort, 5*time.Second); err != nil {

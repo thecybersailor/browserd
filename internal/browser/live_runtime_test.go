@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ func TestLiveRuntimeCommandsUseConfiguredScreenSize(t *testing.T) {
 		t.Fatalf("new live runtime plan: %v", err)
 	}
 	commands := plan.Commands()
-	if got := commands[0].Args[3]; got != "1920x1080x24" {
+	if got := commands[0].Args[4]; got != "1920x1080x24" {
 		t.Fatalf("expected Xvfb to use configured screen size, got %q in %+v", got, commands[0])
 	}
 }
@@ -31,13 +32,13 @@ func TestLiveRuntimePlanRejectsMissingScreenSize(t *testing.T) {
 	}
 }
 
-func TestLiveRuntimePlanAllocatesDisplayAndPorts(t *testing.T) {
+func TestLiveRuntimePlanDefersDisplayAllocationUntilStart(t *testing.T) {
 	plan, err := NewLiveRuntimePlan("/tmp/session", 1920, 1080)
 	if err != nil {
 		t.Fatalf("new live runtime plan: %v", err)
 	}
-	if plan.Display == "" {
-		t.Fatal("expected display")
+	if plan.Display != "" {
+		t.Fatalf("display must be assigned by the running Xvfb, got %q", plan.Display)
 	}
 	if plan.VNCPort <= 0 {
 		t.Fatalf("expected vnc port, got %d", plan.VNCPort)
@@ -69,6 +70,9 @@ func TestLiveRuntimeCommandsUseSessionDisplay(t *testing.T) {
 	if commands[0].Name != "Xvfb" {
 		t.Fatalf("expected Xvfb first, got %+v", commands)
 	}
+	if got := strings.Join(commands[0].Args, " "); !strings.HasPrefix(got, "-displayfd 3 ") || strings.Contains(got, ":99") {
+		t.Fatalf("Xvfb must allocate its own display: %s", got)
+	}
 	if commands[2].Name != "x11vnc" {
 		t.Fatalf("expected x11vnc third, got %+v", commands)
 	}
@@ -77,6 +81,74 @@ func TestLiveRuntimeCommandsUseSessionDisplay(t *testing.T) {
 	}
 	if commands[2].Args[1] != ":99" {
 		t.Fatalf("expected x11vnc to use display, got %+v", commands[2])
+	}
+}
+
+func TestReadXvfbDisplayNotification(t *testing.T) {
+	for _, tc := range []struct {
+		name, notification, want string
+	}{
+		{"zero", "0\n", ":0"},
+		{"allocated", "614\n", ":614"},
+		{"negative", "-1\n", ""},
+		{"malformed", "not-a-display\n", ""},
+		{"empty", "\n", ""},
+		{"partial", "614", ""},
+		{"oversized", strings.Repeat("1", 65), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+			if _, err := writer.WriteString(tc.notification); err != nil {
+				t.Fatal(err)
+			}
+			_ = writer.Close()
+			got, err := readXvfbDisplay(context.Background(), reader, &liveProcess{done: make(chan struct{})})
+			if tc.want == "" {
+				if !errors.Is(err, ErrLiveRuntimeUnhealthy) {
+					t.Fatalf("expected unhealthy runtime, got %q, %v", got, err)
+				}
+			} else if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadXvfbDisplayCancellationAndProcessExit(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline", "exit"} {
+		t.Run(mode, func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			proc := &liveProcess{done: make(chan struct{})}
+			if mode == "cancel" {
+				cancel()
+			} else if mode == "exit" {
+				proc.err = errors.New("startup failed")
+				close(proc.done)
+			}
+			_, err = readXvfbDisplay(ctx, reader, proc)
+			if !errors.Is(err, ErrLiveRuntimeUnhealthy) {
+				t.Fatalf("expected unhealthy runtime, got %v", err)
+			}
+			if mode == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation, got %v", err)
+			}
+			if mode == "deadline" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected deadline, got %v", err)
+			}
+			if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("display pipe must close on failure, got %v", err)
+			}
+		})
 	}
 }
 
