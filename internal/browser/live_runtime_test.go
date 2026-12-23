@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,9 @@ func TestLiveRuntimeCommandsUseSessionDisplay(t *testing.T) {
 	}
 	if commands[2].Name != "x11vnc" {
 		t.Fatalf("expected x11vnc third, got %+v", commands)
+	}
+	if !slices.Contains(commands[2].Args, "-noshm") {
+		t.Fatalf("x11vnc must not allocate SysV shared memory: %v", commands[2].Args)
 	}
 	if commands[3].Name != "websockify" {
 		t.Fatalf("expected websockify fourth, got %+v", commands)
