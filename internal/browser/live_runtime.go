@@ -101,8 +101,10 @@ func (p LiveRuntimePlan) Commands() []LiveCommand {
 			Env:  []string{"DISPLAY=" + p.Display},
 		},
 		{
+			// Canceling the session can SIGKILL x11vnc before it removes its
+			// MIT-SHM segments. Avoid allocating them in the shared IPC namespace.
 			Name: "x11vnc",
-			Args: []string{"-display", p.Display, "-localhost", "-forever", "-shared", "-rfbport", strconv.Itoa(p.VNCPort), "-nopw"},
+			Args: []string{"-display", p.Display, "-noshm", "-localhost", "-forever", "-shared", "-rfbport", strconv.Itoa(p.VNCPort), "-nopw"},
 		},
 		{
 			Name: "websockify",
